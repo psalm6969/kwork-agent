@@ -1,0 +1,636 @@
+"""Scout, analysis queue, and guarded proposal delivery."""
+import asyncio
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import re
+from time import perf_counter
+from pathlib import Path
+from weakref import WeakValueDictionary
+
+from .codex import CodexError, CodexLimitError, route
+from .dag import RolePaused
+from .platform import OrderPlatform, PlatformError, Project, Proposal, drain_thread
+from .portfolio_catalog import matches_service, priority_rank
+from .privacy import mask
+from .scout import SCOUT_RECHECK_MINUTES, ScanReport, listing_order, scout_transport, walk_pages
+from .store import day_start, now
+
+_PROFILE = re.compile(
+    r"\b(?:excel|csv|sql|python|pandas|dax|bpmn|uml|erd|api|openapi)\b|google\s*(?:sheets|таблиц)|"
+    r"power\s*bi|datalens|аналити|дашборд|таблиц|сбор\s+(?:базы|данных|цен)|"
+    r"парсинг|выгрузк|очистк|баз[ауы]\s+(?:данн|поставщик|компан)|сверк|автоматизац|"
+    r"конвертац|интеграц|системн\w+\s+анализ|отч[её]т|диаграмм", re.I,
+)
+_OUTSIDE_DELIVERABLE = re.compile(
+    r"^(?:обложк\w*\s+(?:для|к)\s+видео|снят?ь\s+.{0,30}видео|(?:видео)?монтаж|озвучи|нарисуй|записать\s+вокал)", re.I)
+_PROFILE_ACTION = re.compile(r"подготов|сдела|постро|собра|выгруз|свер|очист|настро|напиш|созда|анализ|автоматизац|отч[её]т|дашборд|конвертац", re.I)
+_EXCLUDED = re.compile(r"накрут|обход\w*\s+блокиров|капч|captcha|взлом|закрыт\w+\s+(?:telegram[\s-]*)?чат", re.I)
+_SECRETS = re.compile(r"(?i)(password|token|api[-_ ]?key|пароль)\s*[:=]\s*[^\s,;]+|\d{6,}:[A-Za-z0-9_-]{20,}")
+_CONTACT = re.compile(r"(?i)(?:https?://|t\.me/|@[\w.]+|[\w.+-]+@[\w.-]+\.[a-z]{2,})")
+_PHONE = re.compile(r"(?<!\w)(?:\+7|8)[ ()-]*(?:\d[ ()-]*){10}(?!\d)")
+_RISKY = re.compile(r"(?i)гарантирую|без предоплат|в обход|оплачу|покупку|бесплатно для вас")
+
+
+def supported_for_auto(title, description):
+    text = f"{title} {description}".casefold()
+    if re.search(r"\b(?:vba|xlsm|dax|bi)\b|макрос|формул|несколько листов|внешн\w+\s+(?:связ|систем)", text):
+        return False
+    clean = re.search(r"\b(?:excel|xlsx)\b", text) and re.search(r"дубл|очистк|повторяющ|пробел", text)
+    sales = re.search(r"\b(?:csv)\b", text) and "продаж" in text and re.search(r"свод|итог|сумм|агрег", text)
+    return bool(clean or sales)
+
+
+def eligible(project, settings):
+    content = f"{project.title} {project.description}"
+    if project.budget_max is None:
+        return False, "Бюджет не указан"
+    if project.budget_max < max(settings["min_budget"], 500 if settings["cold_start"] else 0):
+        return False, "Бюджет ниже порога"
+    if _EXCLUDED.search(content):
+        return False, "Недопустимый запрос или доступ к закрытым данным"
+    if any(topic.casefold() in content.casefold() for topic in settings["deny_topics"]):
+        return False, "Исключено настройками владельца"
+    allowed = settings["allow_topics"]
+    if allowed and not any(topic.casefold() in content.casefold() for topic in allowed):
+        return False, "Не соответствует выбранным темам"
+    additional = any(topic.casefold() in content.casefold() for topic in settings.get("scout_topics", []))
+    if not additional and (_OUTSIDE_DELIVERABLE.search(project.title.strip())
+                           or not (matches_service(content) or _PROFILE.search(content) and _PROFILE_ACTION.search(content))):
+        return False, "Связь с профилем не найдена"
+    return True, ""
+
+
+def fingerprint(project, analyzer=""):
+    data = (project.title, project.description, project.budget_min, project.budget_max, analyzer)
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()
+
+
+def project_from(row):
+    return Project(**{key: row.get(key) for key in Project.__dataclass_fields__})
+
+
+def pilot_text(value):
+    return _PHONE.sub("[скрыто]", _CONTACT.sub("[скрыто]", _SECRETS.sub("[скрыто]", value)))
+
+
+class Agency:
+    def __init__(self, store, platforms, codex=None, stop_file=None, orders=None, intelligent=None, *, ignore_daily_ai=False,
+                 external_writes=True, allow_full_auto=True, live=None):
+        self.store = store
+        self.platforms = {service.name: service for service in platforms}
+        self.codex = codex
+        self.orders = orders
+        self.intelligent = intelligent
+        self.ignore_daily_ai = ignore_daily_ai and store.simulation
+        self.external_writes = external_writes
+        self.allow_full_auto = allow_full_auto
+        self.live = live
+        self.last_scout_report = None
+        self._verified_details = {}
+        self.stop_file = Path(stop_file) if stop_file else None
+        self._stopped = False
+        self._platform_io = asyncio.Lock()
+        self._order_locks = WeakValueDictionary()
+
+    def _order_lock(self, order_id):
+        lock = self._order_locks.get(order_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._order_locks[order_id] = lock
+        return lock
+
+    def stopped(self):
+        return self._stopped or (self.stop_file is not None and self.stop_file.exists())
+
+    def stop(self):
+        self._stopped = True
+        if self.stop_file is not None:
+            self.stop_file.touch(exist_ok=True)
+        self.store.update(halted=True, paused=True, draining=False, mode="dry_run", auto_since="")
+        self.store.event("Экстренная остановка")
+
+    def resume(self):
+        if self.stop_file and self.stop_file.exists():
+            self.stop_file.unlink()
+        self._stopped = False
+        self.store.update(halted=False, paused=False, draining=False, mode="dry_run", auto_since="")
+
+    def activate(self):
+        if (not self.allow_full_auto or not self.external_writes or not self.store.settings()["mvp_verified"] or self.stopped()
+                or any(getattr(adapter, "requires_release", False) and not self.can_release(adapter.name, "submit")
+                       for adapter in self.platforms.values())):
+            return False
+        self.store.update(mode="full_auto", paused=False, halted=False, auto_since=now())
+        self.store.event("FULL AUTO активирован владельцем")
+        return True
+
+    def scout_stopped(self):
+        settings = self.store.settings()
+        return (self.stopped() or settings["paused"] or settings["halted"] or settings["draining"]
+                or self.store.control_paused("role", "Scout"))
+
+    async def scan(self, *, mode=None):
+        async with self._platform_io:
+            settings = self.store.settings()
+            if self.scout_stopped():
+                self.last_scout_report = None
+                return 0, 0
+            selected = mode or settings["scout_mode"]
+            if selected not in {"initial", "incremental"}:
+                raise ValueError("Неизвестный режим Scout")
+            report = self.last_scout_report = ScanReport(now(), mode=selected, requested_depth=settings["scout_depth"], ai_calls=0)
+            filter_key = hashlib.sha256(json.dumps(
+                ["services-13-v2", *[settings[key] for key in ("min_budget", "cold_start", "allow_topics", "deny_topics", "scout_topics")]],
+                ensure_ascii=False).encode()).hexdigest()
+            started = perf_counter()
+            try:
+                self._verified_details.clear()
+                await self._walk_scout(report, settings, filter_key)
+                if selected == "incremental" and not self.scout_stopped():
+                    await self._refresh_scout_details(report.started_at)
+            finally:
+                report.seconds = perf_counter() - started
+                if self.scout_stopped():
+                    report.basis = "Поиск остановлен. Показаны сохранённые результаты."
+                self.store.save_scout_run(report)
+            if report.total:
+                self.store.event("Поиск проектов", f"Карточки {report.total}, страницы {report.pages}, прошли {report.passed}.")
+            if (mode is None and selected == "initial" and report.ends and not self.scout_stopped()
+                    and all(end in {"exhausted", "depth", "visible_end", "scope_limited"} for end in report.ends.values())
+                    and self.store.settings()["scout_mode"] == "initial"):
+                self.store.update(scout_mode="incremental")
+            return report.total, report.passed
+
+    async def _walk_scout(self, report, settings, filter_key):
+        depth = settings["scout_depth"]
+        for adapter in self.platforms.values():
+            if self.scout_stopped():
+                break
+            scope = getattr(adapter, "scan_scope", "default")
+            report.scopes[adapter.name] = scope
+            filters = {}
+            walk_scope = scope
+            if getattr(adapter, "supports_scout_filters", False) and scope == "verified-pagination":
+                rubrics = settings["scout_rubrics"]
+                cutoff = (datetime.fromisoformat(report.started_at) - timedelta(minutes=SCOUT_RECHECK_MINUTES)).isoformat()
+                recent = self.store.query("""SELECT 1 FROM scout_walks WHERE platform=? AND scope=? AND filter_key=?
+                    AND started_at>=? AND end_reason IN ('depth','visible_end','exhausted') LIMIT 1""",
+                    (adapter.name, f"{scope}/{rubrics}/all", filter_key, cutoff))
+                show = "new" if report.mode == "incremental" and recent else "all"
+                filters = {"rubrics": rubrics, "show": show}
+                walk_scope = f"{scope}/{rubrics}/{show}"
+            walk = self.store.open_scout_walk(adapter.name, report.mode, walk_scope, filter_key)
+            cursor_revision = getattr(adapter, "scout_cursor_revision", None)
+            revision = await cursor_revision() if callable(cursor_revision) else None
+            walk, resumed, furthest = self.store.prepare_scout_walk(walk, revision)
+            report.resumed |= resumed
+            anchor = self.store.scout_boundary(walk) if report.mode == "incremental" else set()
+            # Offset recovery always overlaps the head. Extra pages are permitted only in local sources.
+            local_recovery = self.store.simulation and adapter.name == "sandbox" and bool(anchor)
+            verify_coverage = bool(anchor) and (local_recovery or not filters and scope == "verified-pagination")
+            cap = max(depth, furthest) + 3 if local_recovery else depth
+            head, joined = set(), False
+            if resumed and walk["pages"]:
+                head = {row["project_id"] for row in self.store.query(
+                    "SELECT project_id FROM scout_walk_items WHERE walk_id=?", (walk["id"],))}
+            failed = False
+            try:
+                if walk["end_reason"] is None:
+                    async with scout_transport(adapter, **filters) as fetch:
+                        async for page, cursor, pages in walk_pages(adapter, cap, self.scout_stopped, cursor=walk["cursor"],
+                                                                   visited=json.loads(walk["visited"]), pages=walk["pages"], fetch=fetch):
+                            page_ids = {project.id for project in page.projects}
+                            if pages == 1:
+                                head = page_ids
+                            joined |= bool(anchor & page_ids)
+                            candidate_depth = cap if local_recovery and not joined else depth
+                            walk = self.store.record_scout_page(walk, page, cursor, pages, candidate_depth,
+                                                               lambda p: eligible(p, settings),
+                                                               needs_coverage=verify_coverage and not joined, head=head)
+                            if walk["end_reason"] == "cursor_repeated":
+                                raise PlatformError("Источник повторил курсор страницы Scout")
+                            if walk["end_reason"] is not None:
+                                break
+            except PlatformError as exc:
+                failed = True
+                self.store.error("Поиск", str(exc))
+                if adapter.name == "kwork" and any(flag in str(exc).casefold() for flag in (
+                    "http_403", "http_429", "challenge", "captcha", "доступ запрещён"
+                )):
+                    self.stop()
+                if self.live:
+                    raise
+            finally:
+                report.pages += walk["pages"]
+                if filters:
+                    report.filters[adapter.name] = {**filters, "pages": walk["pages"]}
+                orders = self.store.query("SELECT DISTINCT listing_order FROM scout_page_views WHERE walk_id=?", (walk["id"],))
+                report.orders[adapter.name] = listing_order(row["listing_order"] for row in orders)
+                report.ends[adapter.name] = walk["end_reason"] or (
+                    "failed" if failed else "paused" if self.scout_stopped() else "coverage_pending")
+                for row in self.store.scout_walk_counts(walk["id"]):
+                    n = row["n"]
+                    report.new += n if row["fresh"] else 0
+                    report.known += 0 if row["fresh"] else n
+                    report.changed += n if row["changed"] else 0
+                    report.unchanged += n if not row["fresh"] and not row["changed"] else 0
+                    if row["accepted"]:
+                        report.passed += n
+                    else:
+                        report.rejected += n
+                        report.reasons[row["reason"]] += n
+
+    async def _refresh_scout_details(self, since):
+        for source in self.platforms.values():
+            if not callable(getattr(source, "detail", None)) or self.scout_stopped():
+                continue
+            cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30 if source.name == "kwork" else 0)).isoformat()
+            recent = self.store.query("""SELECT p.id FROM scout_catalog p JOIN scout_detail_revisions d
+                  ON d.platform=p.platform AND d.project_id=p.id
+                WHERE p.platform=? AND p.last_seen>=? AND p.filter_pass=1 AND d.verified_at<?
+                  AND p.status IN ('analyzed','viewed') AND coalesce(p.offer_status,'') NOT IN ('sent','sending','unknown')
+                ORDER BY p.offer_status IN ('approved','draft') DESC,d.verified_at LIMIT 3""", (source.name, since, cutoff))
+            for row in recent:
+                if self.scout_stopped():
+                    return
+                try:
+                    project = await source.detail(row["id"])
+                    if (project.platform, project.id) != (source.name, row["id"]):
+                        raise PlatformError("Источник вернул другую полную карточку")
+                except PlatformError as exc:
+                    self.store.error("Сверка ТЗ", str(exc))
+                    if source.name == "kwork":
+                        raise
+                    break
+                if self.store.verify_scout_detail(project):
+                    self._verified_details[(source.name, project.id)] = project
+
+    def _available_jobs(self):
+        settings = self.store.settings()
+        if (self.codex is None or settings["halted"] or settings["paused"] or settings["draining"] or self.stopped()
+                or any(self.store.control_paused("role", role) for role in ("Analyst", "Sales"))
+                or settings["ai_paused_until"] > now()):
+            return 0
+        if self.ignore_daily_ai:
+            return 1
+        used = self.store.query("SELECT count(*) AS n FROM usage WHERE created_at>=?", (day_start(),))[0]["n"]
+        return max(0, settings["daily_ai"] - used)
+
+    def schedule_analysis(self):
+        if not self._available_jobs():
+            return 0
+        rows = self.store.query("""SELECT * FROM scout_catalog WHERE status IN ('candidate','viewed','analyzed') AND filter_pass=1
+            AND coalesce(offer_status,'') IN ('','needs_review') ORDER BY published_at IS NULL,published_at DESC,first_seen DESC,id DESC LIMIT 80""")
+        settings = self.store.settings()
+        priorities = settings["scout_categories"]
+
+        def priority(row):
+            cold_start = settings["cold_start"] and not supported_for_auto(row["title"], row["description"])
+            return cold_start, priority_rank(row, priorities)
+
+        if settings["cold_start"] or priorities:
+            rows.sort(key=priority)
+        if self.live:
+            rows = [row for row in rows if row["platform"] == "kwork" and row["last_seen"] >= self.live.start_at
+                    and supported_for_auto(row["title"], row["description"])]
+        items = []
+        analyzer = self._analyzer_version()
+        pending = {(row["platform"], row["id"], row["fingerprint"]) for row in self.store.query("""
+            SELECT json_extract(j.value,'$.platform') AS platform,json_extract(j.value,'$.id') AS id,
+                json_extract(j.value,'$.fingerprint') AS fingerprint FROM tasks t,json_each(t.payload) j
+            WHERE t.kind='analyze' AND t.state IN ('pending','running','held') AND j.type='object'""")}
+        for row in rows:
+            project = project_from(row)
+            digest = fingerprint(project, analyzer)
+            if (project.platform, project.id, digest) in pending or self._cached(project.platform, project.id, digest):
+                continue
+            items.append({"platform": project.platform, "id": project.id, "fingerprint": digest})
+            if len(items) == 18:
+                break
+        queued = 0
+        for offset in range(0, len(items), 3):
+            batch = items[offset:offset+3]
+            key = hashlib.sha256(json.dumps(batch, sort_keys=True).encode()).hexdigest()
+            if self.store.enqueue("analyze", self.live.key_prefix + key if self.live else key, batch, 40):
+                queued += len(batch)
+        if self.last_scout_report:
+            self.last_scout_report.ai_queued += queued
+            self.store.save_scout_run(self.last_scout_report)
+        return queued
+
+    async def process_one(self, only=None):
+        settings = self.store.settings()
+        if self.stopped() or settings["halted"] or settings["paused"] or self.store.control_paused("role", "CEO"):
+            return False
+        kinds = (["analyze"] if self._available_jobs() else []) + (["order"] if self.orders else [])
+        task = self.store.take([kind for kind in kinds if only is None or kind in only],
+                               key_prefix=self.live.key_prefix if self.live else None)
+        if not task:
+            return False
+        try:
+            if task["kind"] == "order":
+                order_id = task["payload"]["order_id"]
+                async with self._order_lock(order_id):
+                    if self.intelligent and self.orders.uses_intelligence(order_id):
+                        result = await self.intelligent.run(order_id)
+                    else:
+                        if any(self.store.control_paused("role", role) for role in self.orders.required_roles(order_id)):
+                            raise RolePaused("Ожидание возобновления локального исполнителя или QA")
+                        result = await drain_thread(self.orders.run, order_id)
+                self.store.finish(task["id"], "done" if result.status == "qa_passed" else "failed", result.message)
+                return True
+            await self._analyze(task["payload"])
+        except CodexLimitError as exc:
+            current = datetime.now(timezone.utc)
+            reset = datetime.fromtimestamp(exc.retry_at, timezone.utc) if exc.retry_at else current + timedelta(hours=1)
+            later = max(reset, current + timedelta(minutes=10)).isoformat(timespec="microseconds")
+            self.store.update(ai_paused_until=later)
+            self.store.finish(task["id"], "pending", "Ожидание доступности Codex", later)
+            self.store.event("Лимит Codex", "Очередь сохранена. Проверка доступности после паузы.")
+        except RolePaused as exc:
+            later = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat(timespec="microseconds")
+            self.store.finish(task["id"], "pending", str(exc), later)
+        except (CodexError, PlatformError, RuntimeError) as exc:
+            later = (datetime.now(timezone.utc) + timedelta(minutes=20)).isoformat(timespec="microseconds")
+            self.store.finish(task["id"], "failed" if task["attempts"] >= 1 else "pending", str(exc), later)
+            self.store.error("Анализ", str(exc))
+            if self.live and isinstance(exc, PlatformError):
+                raise
+        except asyncio.CancelledError:
+            self.store.finish(task["id"], "pending", "Остановлено владельцем")
+            raise
+        else:
+            self.store.finish(task["id"], "done", "Пакет обработан")
+        return True
+
+    async def process_batch(self):
+        settings = self.store.settings()
+        limit = self.store.active_limit(settings)
+
+        async def worker():
+            processed = False
+            while await self.process_one({"order"}):
+                processed = True
+            return processed
+
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(worker()) for _ in range(limit)]
+        if any(task.result() for task in tasks):
+            return True
+        return await self.process_one({"analyze"})
+
+    def enqueue_order(self, order_id):
+        if self.stopped():
+            return False
+        with self.store.connection(immediate=True) as db:
+            settings = self.store._settings(db)
+            if any(settings[key] for key in ("halted", "draining")):
+                return False
+            if not db.execute("SELECT 1 FROM orders WHERE id=?", (order_id,)).fetchone():
+                return False
+            active = db.execute("""SELECT 1 FROM tasks WHERE kind='order'
+                AND json_extract(payload,'$.order_id')=? AND state IN ('pending','running','held')""", (order_id,))
+            if not active.fetchone():
+                stamp = now()
+                db.execute("""INSERT INTO tasks(kind,task_key,payload,priority,available_at,created_at)
+                    VALUES('order',?,?,10,?,?)""",
+                    (f"order/{order_id}/{stamp}", json.dumps({"order_id": order_id}), stamp, stamp))
+        return True
+
+    async def receive_order_attachment(self, adapter: OrderPlatform, order_id, filename, revision):
+        async with self._order_lock(order_id), self._platform_io:
+            self._check_order_io(adapter, "receive_attachment")
+            workspace = self.orders.workspace(order_id)
+            target = self.orders.confined(workspace / "input" / filename, workspace / "input")
+            await adapter.receive_attachment(order_id, target, revision)
+
+    async def deliver_order(self, adapter: OrderPlatform, order_id, revision, *, approved=False):
+        async with self._order_lock(order_id):
+            def before_send():
+                self._check_order_io(adapter, "submit_delivery")
+
+            before_send()
+            artifact = await drain_thread(lambda: self.orders.prepare_delivery(order_id, approved=approved))
+            async with self._platform_io:
+                return await adapter.submit_delivery(order_id, artifact, revision, before_send)
+
+    def _check_order_io(self, adapter, capability):
+        settings = self.store.settings()
+        if (self.platforms.get(adapter.name) is not adapter or self.stopped() or settings["halted"] or settings["paused"] or settings["draining"]
+                or not callable(getattr(adapter, capability, None))):
+            raise PlatformError("Операция с заказом недоступна")
+        if self.store.simulation and adapter.name == "sandbox" and settings["mode"] == "sandbox":
+            return
+        from .release import BROWSER_READS
+        if adapter.name == "kwork" and capability in BROWSER_READS:
+            return
+        if not self.external_writes and capability in {"submit_delivery", "deliver_order_file", "send_order_message"}:
+            raise PlatformError("Текущий контур запрещает внешние операции записи")
+        if not self.can_release(adapter.name, capability):
+            raise PlatformError("Для операции нет живой приёмки текущей версии")
+
+    async def _analyze(self, items):
+        details = {}
+        analyzer = self._analyzer_version()
+        for record in items:
+            platform, project_id = record["platform"], record["id"]
+            if self.stopped() or self.store.settings()["halted"]:
+                raise asyncio.CancelledError
+            observed = self.store.query("SELECT * FROM projects WHERE platform=? AND id=?", (platform, project_id))
+            if not observed or self._cached(platform, project_id, fingerprint(project_from(observed[0]), analyzer)):
+                continue
+            source = self._verified_details.pop((platform, project_id), None)
+            if source is None:
+                source = await self.platforms[platform].detail(project_id)
+            if (source.platform, source.id) != (platform, project_id):
+                raise PlatformError("Источник вернул другую полную карточку")
+            self.store.upsert(source, viewed=True)
+            self.store.verify_scout_detail(source)
+            if not eligible(source, self.store.settings())[0]:
+                self.store.write("UPDATE projects SET status='rejected',reason=? WHERE platform=? AND id=?",
+                                 ("Полная карточка не прошла фильтр", platform, project_id))
+                continue
+            current = fingerprint(source, analyzer)
+            if not self._cached(platform, project_id, current):
+                details[f"{platform}/{project_id}"] = (source, fingerprint(project_from(observed[0]), analyzer), current)
+        if not details:
+            return
+        redact = pilot_text if self.live else mask
+        payload = [
+            {"project_id": key, "title": redact(p.title[:180]),
+             "description": redact(p.description[:2500]),
+             "desired_budget": p.budget_min, "maximum_budget": p.budget_max}
+            for key, (p, _, _) in details.items()
+        ]
+        model, effort = route("analysis" if any(len(item["description"]) > 1700 for item in payload) else "simple")
+        if self.stopped() or not self._available_jobs():
+            raise asyncio.CancelledError
+        started = asyncio.get_running_loop().time()
+        try:
+            result = await (self.live.analyze(payload) if self.live else self.codex.analyze(payload))
+        except (CodexError, asyncio.CancelledError) as exc:
+            elapsed = asyncio.get_running_loop().time() - started
+            if not isinstance(exc, CodexLimitError) or exc.launched:
+                self._usage(model, effort, elapsed, {}, type(exc).__name__)
+            raise
+        if result.model != "python":
+            self._usage(result.model, result.effort, result.seconds, result.usage, "ok")
+            if self.last_scout_report:
+                self.last_scout_report.ai_projects += len(payload)
+                self.last_scout_report.ai_calls += 1
+                self.store.save_scout_run(self.last_scout_report)
+        rows = result.data.get("projects")
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise CodexError("Отсутствует список оценок")
+        returned = [row.get("project_id") for row in rows]
+        if any(not isinstance(key, str) for key in returned) or len(returned) != len(details) or set(returned) != set(details):
+            raise CodexError("Полученные ID проектов не совпадают с пакетом")
+        if self.live:
+            rows = await self.live.review_batch(rows, details)
+        for row in rows:
+            source, previous, current = details[row["project_id"]]
+            self._save_analysis(source, {previous, current}, row)
+
+    def _analyzer_version(self):
+        cache_key = getattr(self.codex, "analysis_version", None)
+        version = cache_key() if callable(cache_key) else type(self.codex).__name__
+        return f"{version}:limited-pm-v1" if self.live else version
+
+    def _cached(self, platform, project_id, digest):
+        return bool(self.store.query("SELECT 1 FROM project_analysis WHERE platform=? AND project_id=? AND fingerprint=?",
+                                     (platform, project_id, digest)))
+
+    def _usage(self, model, effort, seconds, usage, outcome):
+        self.store.write("""INSERT INTO usage(model,effort,seconds,input_tokens,output_tokens,cached_input_tokens,outcome,created_at)
+                         VALUES(?,?,?,?,?,?,?,?)""",
+                         (model, effort, seconds, usage.get("input_tokens"), usage.get("output_tokens"),
+                          usage.get("cached_input_tokens"), outcome, now()))
+
+    def _save_analysis(self, project, fingerprints, row):
+        score = row.get("score")
+        if type(score) is not int or not 0 <= score <= 100:
+            raise CodexError("Недопустимая оценка выполнимости")
+        reason = str(row.get("reason", ""))[:600]
+        result = json.dumps(row, ensure_ascii=False)
+        with self.store.connection(immediate=True) as db:
+            db.executemany("INSERT OR REPLACE INTO project_analysis VALUES(?,?,?,?,?,?)",
+                           ((project.platform, project.id, key, score, result, now())
+                            for key in fingerprints))
+            db.execute("UPDATE projects SET status='analyzed',reason=? WHERE platform=? AND id=? AND status<>'offered'",
+                       (reason, project.platform, project.id))
+        draft = row.get("draft")
+        settings = self.store.settings()
+        if score < max(settings["min_score"], 95 if settings["cold_start"] else 0) or not isinstance(draft, dict):
+            return
+        title, body, price, days = (draft.get(k) for k in ("title", "body", "price", "days"))
+        if (not isinstance(title, str) or not isinstance(body, str)
+                or not 5 <= len(title.strip()) <= 80 or not 100 <= len(body.strip()) <= 2000
+                or type(price) is not int or type(days) is not int
+                or not self.store.settings()["min_budget"] <= price <= (project.budget_max or 0)
+                or not 1 <= days <= (3 if settings["cold_start"] else 30)
+                or any(pattern.search(title + "\n" + body) for pattern in (_CONTACT, _RISKY, _SECRETS))):
+            self.store.event("Нужна проверка черновика", f"{project.platform}/{project.id}")
+            return
+        if self.store.offer(project.platform, Proposal(project.id, title.strip(), body.strip(), price, days), fingerprint(project)):
+            self.store.event("Подготовлен отклик", f"{project.platform}/{project.id}")
+
+    async def send_one(self):
+        if not self.external_writes:
+            return False
+        async with self._platform_io:
+            settings = self.store.settings()
+            sandbox = self.store.simulation and settings["mode"] == "sandbox"
+            semi = settings["mode"] == "semi_auto"
+            live = bool(self.live and settings["mode"] == "live_acceptance" and self.live.can_send())
+            if ((not (sandbox or live) and (not settings["mvp_verified"] or settings["mode"] not in {"full_auto", "semi_auto"}))
+                    or settings["paused"] or settings["halted"] or settings["draining"] or self.stopped()):
+                return False
+            rows = self.store.query("""SELECT o.*,p.title AS project_title,p.description AS project_description
+                FROM offers o JOIN projects p ON p.platform=o.platform AND p.id=o.project_id
+                WHERE o.status=? AND o.attempted_at IS NULL AND o.created_at>=? AND o.price>=?
+                AND (p.status='analyzed' OR (?=1 AND p.status='candidate')) AND (?=0 OR (o.days<=3 AND (SELECT a.score FROM project_analysis a
+                    WHERE a.platform=o.platform AND a.project_id=o.project_id ORDER BY a.created_at DESC LIMIT 1)>=?))
+                ORDER BY CASE WHEN ?=1 THEN coalesce((SELECT coalesce(
+                    json_extract(a.result,'$.secondary_review.original_score'),a.score) FROM project_analysis a
+                    WHERE a.platform=o.platform AND a.project_id=o.project_id ORDER BY a.created_at DESC LIMIT 1),0) ELSE 0 END DESC,
+                    CASE WHEN ?=1 AND o.days<=2 AND o.price BETWEEN 500 AND 3000 THEN 0 ELSE 1 END,
+                    o.created_at LIMIT 40""", ("approved" if semi else "draft", settings["auto_since"],
+                    settings["min_budget"], live, settings["cold_start"], max(95, settings["min_score"]), live, settings["cold_start"]))
+            row = next((item for item in rows if (sandbox and item["platform"] == "sandbox")
+                        or (not sandbox and (not live or item["platform"] == "kwork")
+                            and supported_for_auto(item["project_title"], item["project_description"]))), None)
+            if not row:
+                return False
+            adapter = self.platforms.get(row["platform"])
+            if adapter is None:
+                return False
+            if adapter.name == "kwork" and not self.store.kwork_connects_available():
+                return False
+            if not live and getattr(adapter, "requires_release", False) and not self.can_release(adapter.name, "submit"):
+                return False
+            proposal = Proposal(row["project_id"], row["title"], row["body"], row["price"], row["days"])
+            if live or getattr(adapter, "requires_release", False):
+                versions = self.store.query("SELECT detail_digest FROM offer_versions WHERE platform=? AND project_id=?",
+                                            (adapter.name, proposal.project_id))
+                current = await adapter.detail(proposal.project_id)
+                if (not versions or versions[0]["detail_digest"] != fingerprint(current) or current.platform != adapter.name or current.id != proposal.project_id
+                        or not eligible(current, settings)[0] or proposal.price > (current.budget_max or 0)
+                        or not self._cached(adapter.name, proposal.project_id, fingerprint(current, self._analyzer_version()))):
+                    self.store.finish_offer(adapter.name, proposal.project_id, "needs_review", "Карточка изменилась")
+                    self.store.event("Нужна проверка черновика", f"{adapter.name}/{proposal.project_id}: изменилось ТЗ")
+                    return False
+
+            def before_click():
+                if live and not self.live.can_send():
+                    raise PermissionError("Разовая приёмка приостановлена")
+                if not live and getattr(adapter, "requires_release", False) and not self.can_release(adapter.name, "submit"):
+                    raise PermissionError("Возможность отправки не подтверждена для текущей версии")
+                self.store.before_click(adapter.name, proposal.project_id, self.stopped, limited=live)
+
+            try:
+                result = await adapter.submit(proposal, before_click)
+            except PermissionError:
+                return False
+            except (PlatformError, OSError) as exc:
+                self.store.finish_offer(adapter.name, proposal.project_id, "unknown", str(exc), only_started=True)
+                self.store.update(paused=True)
+                return False
+            self.store.finish_offer(adapter.name, proposal.project_id, result.state, result.detail)
+            if result.observed_connects is not None:
+                self.store.write("INSERT OR IGNORE INTO offer_connect_observations VALUES(?,?,?,?,?)",
+                                 (adapter.name, proposal.project_id, *result.observed_connects, now()))
+            self.store.event("Состояние отклика", f"{adapter.name}/{proposal.project_id}: {result.state}. {result.detail}")
+            if result.state in ("unknown", "blocked") and any(flag in result.detail.casefold()
+                for flag in ("http_403", "http_429", "http 403", "http 429", "captcha", "challenge", "ограничил доступ")):
+                self.stop()
+            return True
+
+    async def reconcile(self):
+        async with self._platform_io:
+            if self.stopped():
+                return 0
+            found = 0
+            for row in self.store.query("SELECT * FROM offers WHERE status='unknown' ORDER BY changed_at LIMIT 3"):
+                adapter = self.platforms.get(row["platform"])
+                if self.stopped():
+                    break
+                if adapter:
+                    try:
+                        result = await adapter.reconcile(row["project_id"])
+                    except (OSError, PlatformError) as exc:
+                        self.store.error("Сверка", str(exc))
+                        result = None
+                    if result is True:
+                        self.store.finish_offer(adapter.name, row["project_id"], "sent", "Подтверждено сверкой истории")
+                        found += 1
+                    else:
+                        self.store.write("UPDATE offers SET changed_at=? WHERE platform=? AND project_id=? AND status='unknown'",
+                                         (now(), adapter.name, row["project_id"]))
+            return found
+
+    def can_release(self, platform, capability):
+        from .release import version
+        grant = self.store.settings()["release"]
+        return bool(grant and grant.get("version") == version()
+                    and capability in grant.get("capabilities", {}).get(platform, []))

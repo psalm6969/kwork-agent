@@ -1,0 +1,6 @@
+playwright==1.65.3
+aiogram>=3.20,<4
+openpyxl==3.1.5
+defusedxml==0.7.1
+pandas>=2.3.3,<4
+wasmtime==51.0.0

@@ -7,3 +7,26 @@ __pycache__/
 *.egg-info/
 data/
 *.sqlite*
+
+# Agency runtime and exported artifacts
+/agency-prototype/state/
+/agency-prototype/orders/
+/agency-prototype/portfolio/
+/agency-prototype/work/
+/agency-prototype/.agents/
+/agency-prototype/.venv/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-wal
+*.db-shm
+*.log
+storage-state.json
+playwright/.auth/
