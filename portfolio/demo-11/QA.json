@@ -1,0 +1,10 @@
+{
+  "qa": "passed",
+  "buyer": "accepted",
+  "revision": 1,
+  "artifact_sha256": "8a9342447f9d1b110c0df0ef2b500ac9b9b2e12317adbc8f96dd5048bd7e3eea",
+  "metrics": {
+    "nodes": 4,
+    "edges": 3
+  }
+}

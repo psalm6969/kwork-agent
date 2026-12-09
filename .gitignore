@@ -1,0 +1,58 @@
+# Local execution, private state and authentication
+/state/
+/orders/
+/.venv/
+/.pytest_cache/
+/.agents/skills/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+*.pem
+*.key
+**/Cookies
+**/Cookies-journal
+**/Login Data
+**/Local State
+**/storage-state.json
+**/playwright/.auth/
+
+# Keep only reusable scripts from the local work directory
+/work/*
+!/work/pytest_offline.py
+!/work/remediation_offline.py
+!/work/scout_live_read_only.py
+!/work/kwork_browser_timing.py
+!/work/stage0_offline_pytest.py
+
+# Local audit evidence, client account drafts and deployment notes
+/AUDIT*.md
+/AUTONOMY_ACCEPTANCE.md
+/FIRST_ORDER_RUNBOOK.md
+/KWORK_CONNECTS_CHECK.md
+/LIVE_ACCEPTANCE*.md
+/PROGRESS.md
+/READINESS.md
+/RECHECK_REPORT.md
+/REGRESSION_V2_RESULTS.md
+/REMEDIATION*.md
+/SCOUT*.md
+/SERVICES_AND_PORTFOLIO.md
+/stage0_live_result.md
+/V3_*.md
+/WINDOWS_ACL_REVIEW.md
+/audit_v2/*
+!/audit_v2/tests/
+/audit_v3/*
+!/audit_v3/tests/
+!/audit_v3/fix_verification/
+/portfolio/account/
+/готовые-кворки/

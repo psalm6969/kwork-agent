@@ -1,0 +1,12 @@
+<?xml version='1.0' encoding='utf-8'?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" targetNamespace="urn:kwork-agency:demo">
+  <bpmn:process id="SandboxProcess" isExecutable="false">
+    <bpmn:startEvent id="Start" name="Start" />
+    <bpmn:task id="Register" name="Register" />
+    <bpmn:task id="Approve" name="Approve" />
+    <bpmn:endEvent id="End" name="End" />
+    <bpmn:sequenceFlow id="flow1" sourceRef="Start" targetRef="Register" />
+    <bpmn:sequenceFlow id="flow2" sourceRef="Register" targetRef="Approve" />
+    <bpmn:sequenceFlow id="flow3" sourceRef="Approve" targetRef="End" />
+  </bpmn:process>
+</bpmn:definitions>

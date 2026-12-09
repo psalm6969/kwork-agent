@@ -1,0 +1,5 @@
+# The release fingerprint is calculated from the original bytes of these files.
+/agency/*.py -text
+/skills/*/SKILL.md -text
+/stage0_kwork_read.py -text
+/requirements.txt -text
