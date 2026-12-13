@@ -4,6 +4,9 @@ import re
 
 from openpyxl import load_workbook
 
+from .materials import reader as material_reader
+from .privacy import excerpt, table_context
+
 
 def inspect_artifact(path, contract):
     """Return independent defects and a preview for an optional semantic review."""
@@ -15,13 +18,13 @@ def inspect_artifact(path, contract):
         text = path.read_text(encoding="utf-8")
         headings = {match.strip() for match in re.findall(r"^#{1,6}\s+(.+)$", text, re.M)}
         issues = [f"Отсутствует раздел {title}" for title in contract.get("sections", []) if title not in headings]
-        return issues if text.strip() else ["Документ пуст"], {"text": text[:12000], "truncated": len(text) > 12000}
+        return issues if text.strip() else ["Документ пуст"], {"text": excerpt(text, 12000), "truncated": len(text) > 12000}
     if "sections" in contract:
         raise ValueError("Контракт разделов неприменим к книге")
     expected = contract.get("sheets", {})
     if not isinstance(expected, dict):
         raise ValueError("Некорректный контракт таблиц")
-    book = load_workbook(path, read_only=True, data_only=False, keep_links=False)
+    book = load_workbook(material_reader(path), read_only=True, data_only=False, keep_links=False)
     issues, preview = [], {}
     try:
         for key in expected.keys() - set(book.sheetnames):
@@ -57,7 +60,7 @@ def inspect_artifact(path, contract):
                         issues.append(f"Итог {column} расходится с контрольной суммой")
                 except (ValueError, InvalidOperation, IndexError):
                     issues.append(f"Итог {column} невозможно проверить")
-            preview[sheet.title] = {"rows": len(rows), "sample": entries[:12], "truncated": len(entries) > 12}
+            preview[sheet.title] = {"rows": len(rows), "sample": table_context(entries)[:12], "truncated": len(entries) > 12}
     finally:
         book.close()
     return list(dict.fromkeys(issues)), preview

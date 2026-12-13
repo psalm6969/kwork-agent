@@ -12,7 +12,7 @@ from .codex import CodexError, CodexLimitError, route
 from .dag import RolePaused
 from .platform import OrderPlatform, PlatformError, access_restricted, Project, Proposal, drain_thread
 from .portfolio_catalog import matches_service, priority_rank
-from .privacy import mask
+from .privacy import has_credentials, mask
 from .scout import SCOUT_RECHECK_MINUTES, ScanReport, listing_order, scout_transport, walk_pages
 from .store import day_start, now
 
@@ -26,9 +26,7 @@ _OUTSIDE_DELIVERABLE = re.compile(
     r"^(?:обложк\w*\s+(?:для|к)\s+видео|снят?ь\s+.{0,30}видео|(?:видео)?монтаж|озвучи|нарисуй|записать\s+вокал)", re.I)
 _PROFILE_ACTION = re.compile(r"подготов|сдела|постро|собра|выгруз|свер|очист|настро|напиш|созда|анализ|автоматизац|отч[её]т|дашборд|конвертац", re.I)
 _EXCLUDED = re.compile(r"накрут|обход\w*\s+блокиров|капч|captcha|взлом|закрыт\w+\s+(?:telegram[\s-]*)?чат", re.I)
-_SECRETS = re.compile(r"(?i)(password|token|api[-_ ]?key|пароль)\s*[:=]\s*[^\s,;]+|\d{6,}:[A-Za-z0-9_-]{20,}")
 _CONTACT = re.compile(r"(?i)(?:https?://|t\.me/|@[\w.]+|[\w.+-]+@[\w.-]+\.[a-z]{2,})")
-_PHONE = re.compile(r"(?<!\w)(?:\+7|8)[ ()-]*(?:\d[ ()-]*){10}(?!\d)")
 _RISKY = re.compile(r"(?i)гарантирую|без предоплат|в обход|оплачу|покупку|бесплатно для вас")
 
 
@@ -71,7 +69,7 @@ def project_from(row):
 
 
 def pilot_text(value):
-    return _PHONE.sub("[скрыто]", _CONTACT.sub("[скрыто]", _SECRETS.sub("[скрыто]", value)))
+    return _CONTACT.sub("[скрыто]", mask(value))
 
 
 class Agency:
@@ -461,8 +459,8 @@ class Agency:
             return
         redact = pilot_text if self.live else mask
         payload = [
-            {"project_id": key, "title": redact(p.title[:180]),
-             "description": redact(p.description[:2500]),
+            {"project_id": key, "title": redact(p.title)[:180],
+             "description": redact(p.description)[:2500],
              "desired_budget": p.budget_min, "maximum_budget": p.budget_max}
             for key, (p, _, _) in details.items()
         ]
@@ -532,7 +530,8 @@ class Agency:
                 or type(price) is not int or type(days) is not int
                 or not self.store.settings()["min_budget"] <= price <= (project.budget_max or 0)
                 or not 1 <= days <= (3 if settings["cold_start"] else 30)
-                or any(pattern.search(title + "\n" + body) for pattern in (_CONTACT, _RISKY, _SECRETS))):
+                or any(pattern.search(title + "\n" + body) for pattern in (_CONTACT, _RISKY))
+                or has_credentials(title + "\n" + body)):
             self.store.event("Нужна проверка черновика", f"{project.platform}/{project.id}")
             return
         if self.store.offer(project.platform, Proposal(project.id, title.strip(), body.strip(), price, days), fingerprint(project)):

@@ -308,9 +308,9 @@ class MarketOrders:
         from .dag import Node
         from .engine import pilot_text
 
-        history = [{"direction": msg.direction, "body": pilot_text(msg.body[:700])} for msg in details.messages[-6:]]
+        history = [{"direction": msg.direction, "body": pilot_text(msg.body)[:700]} for msg in details.messages[-6:]]
         output = await active.dag.execute(f"proposal-negotiation/{key}/{inbox.key}", [
-            Node("reply", "Negotiator", lambda _: active.routes.negotiate(pilot_text(project[0]["description"][:1800]), history))
+            Node("reply", "Negotiator", lambda _: active.routes.negotiate(pilot_text(project[0]["description"])[:1800], history))
         ])
         decision = output["reply"]
         if decision["requirements_changed"]:

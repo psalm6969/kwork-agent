@@ -5,6 +5,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from openpyxl import load_workbook
 
+from .materials import reader as material_reader
+
 
 def columns(workbook, tab, header):
     if tab not in workbook:
@@ -71,7 +73,7 @@ def sla_check(workbook):
 def verify(case_id, brief, inputs, artifact):
     if not brief.strip():
         return ["У независимого QA отсутствует утверждённое ТЗ"]
-    book = load_workbook(artifact, read_only=True, data_only=False)
+    book = load_workbook(material_reader(artifact), read_only=True, data_only=False)
     try:
         if any(cell.data_type == "f" for sheet in book for row in sheet.iter_rows() for cell in row):
             return ["В итоговом файле присутствуют исполняемые формулы"]

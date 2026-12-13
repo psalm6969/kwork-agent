@@ -10,6 +10,8 @@ from defusedxml.ElementTree import parse as safe_xml
 from openpyxl import Workbook
 from openpyxl.chart import BarChart, Reference
 
+from .materials import reader as material_reader
+
 from . import reusable_tools as base
 
 BPMN = "http://www.omg.org/spec/BPMN/20100524/MODEL"
@@ -238,13 +240,13 @@ def independent(kind, source, output, _metrics):
             expected[row["category"]] += base.kopecks(row["amount"])
         rows = list(base.workbook_rows(output))
         actual = {category: base.kopecks(str(amount)) for category, amount in rows[1:]}
-        with ZipFile(output) as archive:
+        with ZipFile(material_reader(output)) as archive:
             require(any(name.startswith("xl/charts/chart") for name in archive.namelist())
                     and len(rows) - 1 == len(actual) and actual == expected, "Таблица или диаграмма не прошла сверку")
     elif kind in {"bpmn", "erd"}:
         nodes, edges = graph(load_object(source))
         if kind == "bpmn":
-            process = safe_xml(output).getroot().find(f"{{{BPMN}}}process")
+            process = safe_xml(material_reader(output)).getroot().find(f"{{{BPMN}}}process")
             require(process is not None, "В BPMN отсутствует процесс")
             kinds = {"start": "startEvent", "end": "endEvent", "task": "task"}
             actual_nodes = {node.get("id"): node.tag.split("}")[-1] for node in process if node.tag != f"{{{BPMN}}}sequenceFlow"}

@@ -377,10 +377,11 @@ class Codex:
 
     async def analyze(self, projects):
         from .portfolio_catalog import relevant
+        from .privacy import model_context
 
         task = "analysis" if any(len(item["description"]) > 1700 for item in projects) else "simple"
         cards = [{**item, "verified_demos": relevant(item["title"] + " " + item["description"])} for item in projects]
-        prompt = self.analysis_rules() + "\nДанные проектов JSON:\n" + json.dumps(cards, ensure_ascii=False)
+        prompt = self.analysis_rules() + "\nДанные проектов JSON:\n" + model_context(cards)
         return await self.run(task, prompt, SCHEMA)
 
     def analysis_rules(self):

@@ -8,6 +8,8 @@ from zipfile import ZipFile
 
 from openpyxl import Workbook, load_workbook
 
+from .materials import reader as material_reader
+
 MAX_FILE_BYTES = 25_000_000
 MAX_XML_BYTES = 100_000_000
 MAX_ROWS = 100_000
@@ -16,13 +18,13 @@ MAX_ROWS = 100_000
 def workbook_rows(path):
     if path.stat().st_size > MAX_FILE_BYTES:
         raise ValueError("Книга слишком велика для локальной обработки")
-    with ZipFile(path) as archive:
+    with ZipFile(material_reader(path)) as archive:
         entries = archive.infolist()
         if (len(entries) > 3000 or sum(entry.file_size for entry in entries) > MAX_XML_BYTES
                 or any("externallink" in entry.filename.lower() or "vbaproject" in entry.filename.lower()
                        for entry in entries)):
             raise ValueError("Архив Excel превышает лимит или содержит внешние связи")
-    workbook = load_workbook(path, read_only=True, data_only=False, keep_links=False)
+    workbook = load_workbook(material_reader(path), read_only=True, data_only=False, keep_links=False)
     try:
         if len(workbook.worksheets) != 1:
             raise ValueError("Эта операция поддерживает одну таблицу на одном листе")
