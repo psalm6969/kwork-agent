@@ -1,0 +1,119 @@
+"""Fixture and buyer checks only. No model, browser or production DB."""
+import asyncio
+import json
+from io import BytesIO
+
+import pytest
+from openpyxl import Workbook, load_workbook
+from agency.codex import Codex
+from agency.engine import eligible
+from agency.orders import OrderError
+from agency.platform import Proposal, PlatformError
+from agency.project_runtime import unpack
+from agency.sandbox import SandboxRun, TRIALS
+from agency.sandbox_commercial import OFFERS, TERMS, materials, order_id
+from agency.sandbox_buyer_checks import expected, workbook_ok, vectors
+from agency.privacy import has_credentials
+
+
+@pytest.fixture(autouse=True)
+def no_models(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("No model calls during preparation")
+    monkeypatch.setattr(Codex, "run", forbidden)
+    monkeypatch.setattr(Codex, "inspect", forbidden)
+
+
+def award(run):
+    key = run.case.id
+    budget, days = TERMS[key][:2]
+    offer = Proposal(key, "Оценка", "Проверка работы виртуального покупателя", budget, days)
+    asyncio.run(run.market.submit(offer, lambda: None))
+    run.market.decide()
+    asyncio.run(run.step())
+
+
+@pytest.mark.parametrize("key", OFFERS)
+def test_prepare_only(tmp_path,key):
+    assert TRIALS[key] == OFFERS[key]
+    r = SandboxRun(tmp_path/key,OFFERS[key],use_full_quota=True)
+    assert not r.use_full_quota
+    p, = asyncio.run(r.market.scan())
+    assert eligible(p,r.store.settings())[0]
+    budget, days, question, answer, change = TERMS[key]
+    assert p.budget_max == budget and str(days) in p.listing_time
+    assert change not in p.description
+    award(r)
+    assert r.market.state()["stage"] == "queued"
+    home = r.orders.workspace(key)
+    brief = (home/"task.md").read_text(encoding="utf8")
+    assert answer in brief and change not in brief and not has_credentials(brief)
+    assert question in [m["body"] for m in r.store.query("SELECT body FROM messages")]
+    assert not r.store.query("SELECT * FROM finance")
+    with pytest.raises(OrderError):
+        r.settle()
+    with pytest.raises(OrderError):
+        asyncio.run(r.input(2))
+    if key >= "32":
+        tree = unpack((home/"input/project.zip").read_bytes())
+        assert not any("buyer" in k or "oracle" in k for k in tree)
+        assert list(vectors(key,1,True)) != list(vectors(key,2,True))
+        assert r.agency.intelligent.project_runtime.wsl
+    assert not r.store.query("SELECT * FROM codex_runs")
+
+
+def workbook(key,rev):
+    book=Workbook()
+    book.remove(book.active)
+    for sheet, values in expected(key,rev).items():
+        page=book.create_sheet(sheet)
+        for row in values:
+            page.append(row)
+    buf=BytesIO()
+    book.save(buf)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("key", ["29","30","31"])
+def test_buyer_workbook_versions(key):
+    v1=workbook(key,1)
+    assert workbook_ok(key,1,v1)
+    assert not workbook_ok(key,2,v1)
+    assert workbook_ok(key,2,workbook(key,2))
+
+
+def test_revisions_and_finance_guard(tmp_path):
+    # Test the buyer protocol with an in-memory oracle fixture, not an executor result.
+    run=SandboxRun(tmp_path/"test",OFFERS["31"])
+    award(run)
+    first = run.orders.workspace("31")
+    async def receipt(rev):
+        f=tmp_path/f"fixture{rev}.xlsx"
+        f.write_bytes(workbook("31",rev))
+        return await run.market.submit_delivery(order_id("31",rev),f,rev,lambda:None)
+    with pytest.raises(PlatformError):
+        asyncio.run(receipt(2))
+    assert asyncio.run(receipt(1))=="revision_requested"
+    with pytest.raises(OrderError):
+        run.settle()
+    run.store.write("UPDATE orders SET status='revision_required' WHERE id='31'")
+    run.market.change("revision_requested")
+    asyncio.run(run.step())
+    second=run.orders.workspace("31-r2")
+    assert TERMS["31"][4] in (second/"task.md").read_text(encoding="utf8")
+    specs=[json.loads((p/"requirements.json").read_bytes()) for p in (first,second)]
+    assert specs[0]["deadline"]==specs[1]["deadline"]
+    assert run.status()["revision"]==2
+    assert asyncio.run(receipt(2))=="accepted"
+    run.settle()
+    run.settle()
+    assert len(run.store.query("SELECT * FROM finance"))==2
+
+
+def test_material_sizes():
+    book=load_workbook(BytesIO(materials("29")["stock.xlsx"]),read_only=True)
+    assert sum(1 for row in book.active.values)==6241
+    book.close()
+    assert len(materials("30")["transactions.csv"].splitlines())==54001
+    directory=json.loads(materials("31")["directory.json"])
+    assert sum(len(p["results"]) for p in directory["pages"])==80
