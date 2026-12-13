@@ -1,6 +1,7 @@
 """Opt-in Linux execution. Only a trusted local caller may choose an image."""
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 from threading import Thread
@@ -13,6 +14,13 @@ from .wasm import Buffer, GuestError
 _BOOT = """
 import json,os,sys
 from pathlib import Path
+# Fail closed if a rootless daemon silently ignored a requested cgroup limit.
+cg = Path('/sys/fs/cgroup')
+quota,period = (cg/'cpu.max').read_text().split()
+if (int((cg/'memory.max').read_text()) > 384*1024**2 or
+    int((cg/'pids.max').read_text()) > 48 or int(quota) > int(period)
+    or os.getuid() != 65534 or set(os.listdir('/sys/class/net')) != {'lo'}):
+    sys.exit(125)
 tree,args,data=json.load(sys.stdin)
 for name,value in tree.items():
     p=Path(name)
@@ -22,21 +30,31 @@ Path('/tmp/input').write_bytes(data.encode())
 with open('/tmp/input','rb') as stream:
     os.dup2(stream.fileno(),0)
 os.execvpe(args[0],args,{'HOME':'/tmp','PATH':'/usr/local/bin:/usr/bin:/bin',
-    'PYTHONPATH':'/work:/work/vendor','PIP_NO_INDEX':'1','PIP_DISABLE_PIP_VERSION_CHECK':'1'})
+    'PYTHONPATH':'/work:/work/vendor','PIP_NO_INDEX':'1','PIP_DISABLE_PIP_VERSION_CHECK':'1',
+    'npm_config_offline':'true','npm_config_audit':'false','npm_config_fund':'false'})
 """
 
 
+def wsl_cli():
+    # Dedicated Ubuntu instance, first non-root user. Never forward the Windows Docker context.
+    return [str(Path(os.environ["SystemRoot"]) / "System32/wsl.exe"),
+            "--distribution", "Ubuntu-24.04", "--cd", "/", "--exec",
+            "/usr/bin/docker", "--host", "unix:///run/user/1000/docker.sock"]
+
+
 class ContainerProject:
-    def __init__(self, image):
+    def __init__(self, image, *, wsl=False):
+        self.wsl = wsl
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
             raise GuestError("Explicit local image ID required")
         self.image = image
         self.tools = ("Linux container " + image + ". Run python, node or sh -ec commands in /work. "
-                      "Each starts fresh; no network. Use offline dependencies in /wheels or bundled vendor. "
+                      "Each starts fresh; no network. Install /wheels/idna-3.21-py3-none-any.whl via pip -t vendor "
+                      "or npm install --offline --ignore-scripts /wheels/semver-7.8.6.tgz and test in the same shell. "
                       "Only edits returned through the file protocol persist.")
 
     def run_command(self, tree, argv, stdin=""):
-        if not argv or argv[0] not in {"python", "node", "sh"} or len(json.dumps(argv)) > 4096:
+        if not argv or argv[0] not in {"python", "node", "npm", "sh"} or len(json.dumps(argv)) > 4096:
             raise GuestError("Invalid container command")
         if len(stdin.encode()) > 256000:
             raise GuestError("Input too large")
@@ -44,11 +62,11 @@ class ContainerProject:
         name = "agency-test-" + uuid4().hex
         # Fixed local transport, never inherit DOCKER_HOST or the caller's current context.
         endpoint = "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
-        cli = ["docker", "--host", endpoint]
+        cli = wsl_cli() if self.wsl else ["docker", "--host", endpoint]
         env = {k: v for k,v in os.environ.items() if k.lower() in {"path","systemroot","windir","temp","tmp"}}
         args = cli + ["run", "--pull=never", "--rm", "-i", "--name", name, "--network=none",
-                      "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
-                      "--user=65534:65534", "--pids-limit=48", "--memory=384m", "--cpus=1",
+                      "--read-only", "--log-driver=none", "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
+                      "--user=65534:65534", "--pids-limit=48", "--memory=384m", "--memory-swap=384m", "--cpus=1",
                       "--tmpfs=/work:rw,nosuid,nodev,size=64m,mode=1777",
                       "--tmpfs=/tmp:rw,nosuid,nodev,size=32m,mode=1777",
                       "--workdir=/work", "--entrypoint=/usr/local/bin/python",

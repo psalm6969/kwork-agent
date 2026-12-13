@@ -9,6 +9,7 @@ from .materials import publish
 from .orders import OrderError, digest, overdue
 from .platform import drain_thread
 from .privacy import has_credentials
+from . import project_qa
 from .project_runtime import ProjectPython, edit, pack, unpack
 from .store import now
 from .wasm import GuestError
@@ -38,7 +39,7 @@ def check_result(run, expected):
     if run.code:
         return False
     try:
-        return json.dumps(json.loads(run.out), sort_keys=True, allow_nan=False) == json.dumps(
+        return json.dumps(project_qa.strict_json(run.out), sort_keys=True, allow_nan=False) == json.dumps(
             expected, sort_keys=True, allow_nan=False)
     except (ValueError, RecursionError):
         return False
@@ -52,14 +53,16 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         raise OrderError("Technical projects require isolated acceptance")
     # Acceptance vectors belong to the trusted caller, never to the incoming ZIP or model.
     checks = worker.project_checks.get(oid)
-    if not checks or len(checks) > 32 or has_credentials(brief):
+    if (checks and len(checks) > 32) or has_credentials(brief):
         raise OrderError("Independent checks and a public brief are required")
     source = orders.confined(directory / "input/project.zip", directory / "input")
     archive = inputs.capture(source)
     original = tree = unpack(archive.data)
+    contract = project_qa.derive(brief, original)
     runtime = worker.project_runtime
     if runtime is None:
-        runtime = worker.project_runtime = await drain_thread(lambda: ProjectPython(fuel=18_000_000_000))
+        contract = project_qa.derive(brief, original)
+    runtime = worker.project_runtime = await drain_thread(lambda: ProjectPython(fuel=18_000_000_000))
     version = fingerprint_of(["project-v1", hashes, archive.checksum, runtime.tools, INSTRUCTION])
     stop = db.path.parent / "stop.flag"
 
@@ -75,8 +78,10 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         return {"brief": brief, "paths": sorted(tree), "tools": runtime.tools,
                 "steps": ["Inspect source", "Implement changes", "Run tests", "Independent black-box QA"]}
 
-    async def develop(ctx):
+    async def quota_guard():
         guard()
+        if worker.model is None:
+            raise OrderError("Model disabled in offline replay")
         if isinstance(worker.model, Codex):
             if (worker.model.use_full_quota or not worker.model.daily_limit
                     or getattr(worker.model.journal, "store", None) is not db):
@@ -87,6 +92,29 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
                     or db.settings()["ai_paused_until"] > now()):
                 raise CodexLimitError("Project quota unavailable or reserved", launched=False)
         guard()
+
+    async def acceptance(_):
+        await quota_guard()
+        return await worker.ask("simple", project_qa.INSTRUCTION, {"brief": brief, "source": original,
+                                "derived": contract}, project_qa.PLAN)
+
+    criteria = []
+    if not checks:
+        guard()
+        review = await worker.dag.execute(f"{oid}/project/{version}/criteria-v1", [
+            Node("criteria", "QA", acceptance, context={"brief": brief, "contract": contract})])
+        checks = project_qa.compile_plan(review["criteria"], original)
+        project_qa.check_coverage(checks, contract)
+        criteria = [c["criterion"] for c in review["criteria"]["cases"]]
+    checks = list(checks)
+    for probe in contract["boundary"]:
+        if probe not in checks:
+            checks.append(probe)
+    if len(checks) > 32:
+        raise OrderError("QA case limit exceeded")
+
+    async def develop(ctx):
+        await quota_guard()
         return await worker.task(oid, "Developer", turn, "Edit project", payload,
                                  lambda: worker.ask("execution", INSTRUCTION, {**payload, "plan": ctx["plan"]}, PATCH),
                                  fingerprint=version, model_task="execution")
@@ -108,14 +136,16 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
             return {"passed": False, "error": "command failed"}
         # Reopen the exact distribution, with fresh instances for each hidden check.
         distribution = unpack(data)
-        for name in getattr(runtime, "protected", ()):
+        for name in set(getattr(runtime, "protected", ())).union(contract["protected"]):
             if name in original and distribution.get(name) != original[name]:
                 return {"passed": False, "error": "Protected source changed"}
         results = []
         for argv, stdin, expected in checks:
             guard()
             run = await drain_thread(runtime.run_command, distribution, argv, stdin)
-            results.append(check_result(run, expected))
+            applies = project_qa.applies(contract, argv)
+            results.append(check_result(run, expected) and (
+                not applies or project_qa.matches_schema(contract["json_keys"], expected)))
         return {"passed": all(results), "checks": results, "artifact": sha(data)}
 
     feedback = {}
@@ -129,10 +159,7 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         ]))["edit"]
         guard()
         try:
-            changes = proposal["edits"]
-            if db.simulation and hasattr(runtime, "prepare_edits"):
-                changes = runtime.prepare_edits(changes)
-            candidate = edit(tree, changes)
+            candidate = edit(tree, proposal["edits"])
             commands = proposal["commands"]
             if not 1 <= len(commands) <= 3 or any(not isinstance(c["argv"], list) or
                     not all(isinstance(x, str) for x in c["argv"]) or not isinstance(c["stdin"], str)
@@ -160,7 +187,8 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         guard()
         orders.certify(oid, report, {**hashes, "input_snapshot": True, "inputs": {"input/project.zip": archive.checksum},
             "execution": version, "file": output.name, "status": "qa_passed", "sha256": sha(data),
-            "qa_policy": fingerprint_of(checks), "qa": verdict, "attempt": turn,
+            "qa_policy": fingerprint_of([checks,contract]), "criteria": criteria, "derived": contract,
+            "qa": verdict, "attempt": turn,
             "summary": proposal["summary"], "limitations": proposal["limitations"], "tests": result["commands"]})
         db.write("INSERT OR REPLACE INTO files VALUES(?,?,?)", (oid, output.name, "qa_passed"))
         return orders.result(oid, "qa_passed", output, report, "Project passed independent checks")

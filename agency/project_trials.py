@@ -99,37 +99,8 @@ def ledger_vectors():
 CASES = {"web":(WEB,BRIEF_WEB,web_vectors),"ledger":(LEDGER,BRIEF_LEDGER,ledger_vectors)}
 
 class TrialPython(ProjectPython):
-    """Owner-approved formatting for exactly two synthetic model outputs."""
+    """Immutable entry points for the trial."""
     protected = ("main.py", "request.py", "products.json")
-
-    def prepare_edits(self, changes):
-        import ast
-        from hashlib import sha256
-        from .privacy import has_credentials
-
-        result = []
-        for change in changes:
-            text = change["text"]
-            key = sha256(text.encode()).hexdigest()
-            if change["path"] == "catalog.py" and key in {
-                "45fc6240300212f5cd8bbb2a45f01007f0acedee3b559915670360a39b9bdf2b",
-                "7d9c9c1435ca122ca40815c025bb16b4b9cfe8a84ea4bc378fc97d684ca806c0",
-            }:
-                original = ast.parse(text)
-                slices = [node for node in ast.walk(original) if isinstance(node, ast.Slice)]
-                if len(slices) != 1:
-                    raise ValueError("Unexpected slice count")
-                part = ast.get_source_segment(text, slices[0])
-                if part not in ("start:start + page_size", "start:start + size") or text.count(part) != 1:
-                    raise ValueError("Unexpected slice")
-                updated = text.replace(part, "(start):" + part.split(":")[1])
-                if ast.dump(original) != ast.dump(ast.parse(updated)) or has_credentials(updated):
-                    raise ValueError("Trial equivalence or credential check failed")
-                print("Equivalent AST; credential check passed", key, sha256(updated.encode()).hexdigest())
-                change = dict(change, text=updated)
-            result.append(change)
-        return result
-
 
 async def trial(live=False, primary_reserve=True):
     runtime = TrialPython(fuel=18_000_000_000)

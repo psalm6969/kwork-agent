@@ -1,4 +1,5 @@
 """Project commands never run in the owner's shell."""
+import ast
 from dataclasses import dataclass
 from io import BytesIO
 import json
@@ -8,7 +9,7 @@ import tempfile
 import zlib
 from zipfile import ZipFile, ZipInfo, BadZipFile, ZIP_STORED, ZIP_DEFLATED
 
-from .privacy import has_credentials
+from .privacy import _secret_key, has_credentials, mask
 from .wasm import Buffer, GuestError, PythonGuest
 
 
@@ -24,15 +25,74 @@ def safe(name):
     return name
 
 
+def source_text(name, text):
+    """Disambiguate Python syntax only. Never drop comments, values or existing checks."""
+    if not has_credentials(text):
+        return text
+    error = GuestError("Project requires private review")
+    if not name.endswith(".py") or mask(text) != "[исключено: incomplete structured data]":
+        raise error
+    try:
+        before = ast.parse(text)
+        lines = text.encode().split(b"\n")
+        edits = []
+        for node in ast.walk(before):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if _secret_key(node.value) or has_credentials(node.value):
+                    raise error
+            if isinstance(node, ast.Name) and _secret_key(node.id):
+                raise error
+            if isinstance(node, (ast.ListComp, ast.List)):
+                head = node.elt if isinstance(node, ast.ListComp) else next(iter(node.elts), None)
+                if (isinstance(head, ast.Dict) and head.lineno == head.end_lineno
+                        and lines[head.lineno-1][:head.col_offset].rstrip().endswith(b"[")):
+                    # Insert only parentheses at token boundaries. Other edits may nest inside.
+                    edits.append((head.lineno-1, head.col_offset, head.end_col_offset))
+            if isinstance(node, ast.Slice) and isinstance(node.lower, ast.Name):
+                item = node.lower
+                if _secret_key(item.id):
+                    raise error
+                edits.append((item.lineno-1, item.col_offset, item.end_col_offset))
+            # Only unambiguous, single-line Python identifiers. Never modify literal contents.
+            if isinstance(node, ast.Dict) and node.keys:
+                first = node.keys[0]
+            elif isinstance(node, ast.Subscript):
+                first = node.slice
+            elif isinstance(node, ast.List) and node.elts:
+                first = node.elts[0]
+            else:
+                continue
+            if (isinstance(first, ast.Constant) and isinstance(first.value, str)
+                    and first.value.isidentifier() and first.lineno == first.end_lineno
+                    and (isinstance(node, ast.Dict) or lines[first.lineno-1][first.col_offset:first.col_offset+1] == b"'")
+                    and lines[first.lineno-1][:first.col_offset].rstrip().endswith((b"{", b"["))):
+                edits.append((first.lineno-1, first.col_offset, first.end_col_offset))
+        if not edits:
+            raise error
+        if len(edits) > 1024:
+            raise error
+        inserts = [(line, start, b"(") for line, start, _ in edits]
+        inserts.extend((line, end, b")") for line, _, end in edits)
+        for line, pos, mark in sorted(inserts, reverse=True):
+            raw = lines[line]
+            lines[line] = raw[:pos] + mark + raw[pos:]
+        updated = b"\n".join(lines).decode()
+        if ast.dump(before) != ast.dump(ast.parse(updated)) or has_credentials(updated):
+            raise error
+        return updated
+    except (SyntaxError, RecursionError, ValueError, OverflowError):
+        raise error from None
+
+
 def validate(tree):
     if not 1 <= len(tree) <= 80 or sum(len(t.encode()) for t in tree.values()) > 120000:
         raise GuestError("Project size outside limits")
     names = {safe(n).lower() for n in tree}
     if len(names) != len(tree) or any(x.startswith(y + "/") for x in names for y in names):
         raise GuestError("Path collision")
-    if any("\0" in t or has_credentials(t) for t in tree.values()):
-        raise GuestError("Project requires private review")
-    return tree
+    if any("\0" in t for t in tree.values()):
+        raise GuestError("Invalid project text")
+    return {name: source_text(name, text) for name, text in tree.items()}
 
 
 def unpack(data):
