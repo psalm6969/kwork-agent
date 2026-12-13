@@ -125,7 +125,7 @@ class OrderExecutor:
             spec = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return False
-        return isinstance(spec, dict) and spec.get("kind") in {"intelligent", "intelligent_bi", "intelligent_system"}
+        return isinstance(spec, dict) and spec.get("kind") in {"intelligent", "intelligent_bi", "intelligent_system", "technical_project"}
 
     def required_roles(self, order_id):
         directory = self.workspace(order_id)
@@ -133,6 +133,8 @@ class OrderExecutor:
             spec = json.loads(self.confined(directory / "requirements.json", directory).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return ("Data", "QA")
+        if isinstance(spec, dict) and spec.get("kind") == "technical_project":
+            return ("Project Manager", "Developer", "QA")
         return (ROLES.get(spec.get("kind"), "Data"), "QA") if isinstance(spec, dict) else ("Data", "QA")
 
     @staticmethod

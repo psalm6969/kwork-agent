@@ -104,7 +104,8 @@ def official_limit(quota):
 
 class Codex:
     def __init__(self, skills_root, timeout=120, *, use_full_quota=False, concurrency=3, journal=None,
-                 slot_dir=None, daily_limit=None):
+                 slot_dir=None, daily_limit=None, trial_primary_reserve=True):
+        self.trial_primary_reserve = trial_primary_reserve
         self.skills_root = Path(skills_root)
         self.timeout = timeout
         self.use_full_quota = use_full_quota
@@ -288,6 +289,11 @@ class Codex:
                     return
             await asyncio.sleep(0.15)
 
+    def reserved_windows(self, quota):
+        trial = not self.trial_primary_reserve and getattr(getattr(self.journal, "store", None), "simulation", False)
+        return [window for name, window in quota.get("quota", {}).items()
+                if window["used_percent"] >= (100 if trial and name == "primary" else 70)]
+
     async def run(self, task, prompt, schema, *, role_skills=()):
         async with self._slots, self.host_slot():
             if self._official_pause > time.time():
@@ -306,11 +312,10 @@ class Codex:
             if not await self.check_login():
                 raise CodexError("Codex CLI не авторизован через ChatGPT")
             quota = await self.quota()
-            windows = list(quota.get("quota", {}).values())
             blocked, reset = official_limit(quota)
             if blocked:
                 raise CodexLimitError("Официальный лимит Codex исчерпан", retry_at=reset, launched=False)
-            reserved = [window for window in windows if window["used_percent"] >= 70]
+            reserved = self.reserved_windows(quota)
             if reserved and not self.use_full_quota:
                 reset = max((w["resets_at"] or 0 for w in reserved), default=0)
                 raise CodexLimitError("Достигнут внутренний резерв подписки", retry_at=reset or None, launched=False)

@@ -121,7 +121,10 @@ class ToolLibrary:
 
 
 class IntelligentOrders:
-    def __init__(self, orders, model, verify, library, *, guest=None, research=None, local_dry_run=False, semi_auto=False, full_auto=False):
+    def __init__(self, orders, model, verify, library, *, guest=None, research=None, local_dry_run=False, semi_auto=False, full_auto=False,
+                 project_checks=None, project_runtime=None):
+        self.project_checks = project_checks or {}
+        self.project_runtime = project_runtime
         if not orders.store or not (orders.store.simulation or local_dry_run or semi_auto or full_auto):
             raise OrderError("Требуется Sandbox, явный DRY RUN, SEMI AUTO или FULL AUTO")
         self.orders, self.store, self.model, self.verify = orders, orders.store, model, verify
@@ -209,6 +212,9 @@ class IntelligentOrders:
             brief, spec, request_hashes = read_brief_snapshot(inputs.capture(brief_path), inputs.capture(spec_path))
             if overdue(spec):
                 return self.orders.result(order_id, "expired", None, None, "Срок заказа истёк")
+            if spec.get("kind") == "technical_project":
+                from .project_flow import run_project
+                return await run_project(self, order_id, directory, brief, spec, request_hashes, inputs, report)
             return await self._run(order_id, directory, brief, spec, request_hashes, inputs, report)
         except CodexLimitError:
             self.store.write("UPDATE agents SET status='waiting_quota',updated_at=? WHERE name IN (SELECT role FROM agent_tasks "

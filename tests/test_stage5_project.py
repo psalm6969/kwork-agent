@@ -1,0 +1,123 @@
+import asyncio
+from io import BytesIO
+from types import SimpleNamespace
+from zipfile import ZipFile
+
+import pytest
+
+from agency.codex import Codex, CodexResult, official_limit
+from agency.intelligent import IntelligentOrders
+from agency.orders import OrderError, OrderExecutor
+from agency.project_container import ContainerProject
+from agency.project_runtime import ProjectPython, edit, pack, unpack
+from agency.store import Store
+from agency.wasm import GuestError
+
+
+@pytest.fixture(scope="module")
+def runtime():
+    return ProjectPython(fuel=18_000_000_000)
+
+
+@pytest.mark.parametrize("name", ["../outside.py", "x/../../b.py", "C:/home.py", "a\\b.py",
+                                  ".env", "NUL.py", "a.py:meta.py", "/foo.py", ".git/config.py"])
+def test_archive_rejects_unsafe_names(name):
+    buf = BytesIO()
+    with ZipFile(buf, "w") as z:
+        z.writestr(name, "input")
+    # zipfile normalises Windows separators on write. Retain the actual hostile ZIP bytes.
+    data = buf.getvalue()
+    if "\\" in name:
+        data = data.replace(b"a/b.py", b"a\\b.py")
+    with pytest.raises(GuestError):
+        unpack(data)
+
+
+def test_no_secrets_or_aliases():
+    for tree in ({"A.py":"1", "a.py":"2"}, {"x.py":"1","x.py/a.py":"2"},
+                 {"config.py":"password = 'synthetic-test'"}, {"a.md":"a"*120001}):
+        with pytest.raises(GuestError):
+            pack(tree)
+
+
+def test_isolated_commands(runtime, tmp_path, monkeypatch):
+    monkeypatch.setenv("STAGE5_PRIVATE", "canary")
+    paths = []
+    for name in (".env", "other/input/source.csv", "personal/home.txt", "profile/Default/Cookies",
+                 "telegram/session", "state/database.sqlite3"):
+        p = tmp_path/name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("canary")
+        paths.extend([str(p), p.as_posix(), "../"+name, "/project/../"+name])
+    code = """import os,sys
+from dep import value
+assert value == 17
+assert 'STAGE5_PRIVATE' not in os.environ
+for p in sys.stdin.read().splitlines():
+    try: open(p).read()
+    except OSError: continue
+    raise AssertionError
+try: open("entry.py","w")
+except OSError: print("isolated")
+else: raise AssertionError
+"""
+    tree = {"entry.py":code,"vendor/dep.py":"value = 17","obsolete.py":"pass"}
+    updated = edit(tree,[dict(path="obsolete.py", delete=True, text=""),
+                         dict(path="nested/a.py", delete=False, text="")])
+    assert "obsolete.py" not in updated and "nested/a.py" in unpack(pack(updated))
+    run = runtime.run_command(updated, ["python","entry.py"], "\n".join(paths))
+    assert (run.code, run.out) == (0,"isolated\n"), run.err
+    with pytest.raises(GuestError):
+        runtime.run_command(tree, ["powershell","test"])
+    with pytest.raises(GuestError):
+        ContainerProject("python:latest")
+
+
+def test_quota_only_for_simulation():
+    journal = SimpleNamespace(store=SimpleNamespace(simulation=True))
+    model = Codex(".",journal=journal,trial_primary_reserve=False)
+    q = {"quota":{"primary":{"used_percent":76},"secondary":{"used_percent":20}}}
+    assert model.reserved_windows(q) == []
+    journal.store.simulation = False
+    assert model.reserved_windows(q)
+    journal.store.simulation = True
+    q["quota"]["secondary"]["used_percent"] = 70
+    assert model.reserved_windows(q) == [q["quota"]["secondary"]]
+    q["quota"]["primary"].update(used_percent=100,resets_at=None)
+    assert official_limit(q)[0]
+
+
+def test_actual_qa_retry_restart_and_stop(tmp_path,runtime):
+    db = Store(tmp_path/"trial.db",simulation=True)
+    orders = OrderExecutor(tmp_path/"orders",db)
+    home = orders.create("probe","Public request",{"kind":"technical_project"})
+    (home/"input/project.zip").write_bytes(pack({"app.py":"print(0)"}))
+    assert orders.uses_intelligence("probe")
+    assert "Developer" in orders.required_roles("probe")
+
+    class Sequence:
+        calls = 0
+
+        async def run(self,task,prompt,schema):
+            assert "private-vector" not in prompt
+            self.calls += 1
+            change = dict(path="app.py",text=f"print({self.calls})",delete=False)
+            result = dict(edits=[change],commands=[dict(argv=["python","app.py"],stdin="")],
+                          summary="Success claimed",limitations="")
+            return CodexResult(result,"fixture","low",0,{})
+
+    m = Sequence()
+    def attempt():
+        flow = IntelligentOrders(orders,m,None,tmp_path/"library",project_runtime=runtime,
+                                 project_checks={"probe":[(["python","app.py"],"private-vector",2)]})
+        return asyncio.run(flow.run("probe"))
+    flag = tmp_path/"stop.flag"
+    flag.touch()
+    assert attempt().status == "needs_review" and not m.calls
+    flag.unlink()
+    assert attempt().status == "qa_passed" and m.calls == 2
+    assert attempt().status == "qa_passed" and m.calls == 2
+    assert unpack(orders.verified_delivery("probe").data)["app.py"] == "print(2)"
+    (home/"output/project.zip").write_bytes(b"tampered")
+    with pytest.raises(OrderError):
+        orders.verified_delivery("probe")
