@@ -54,6 +54,7 @@ def create_workbook(result, path):
     sheets = result.get("sheets")
     if not isinstance(sheets, dict) or not 1 <= len(sheets) <= 8:
         raise GuestError("Нужен объект sheets с 1–8 листами")
+    remaining = 100000
     workbook = Workbook()
     try:
         workbook.remove(workbook.active)
@@ -62,14 +63,17 @@ def create_workbook(result, path):
             if (not isinstance(name, str) or not 1 <= len(name) <= 31 or name.casefold() in sheet_names
                     or re.search(r"[\[\]:*?/\\\x00-\x1f]", name)):
                 raise GuestError("Недопустимое или повторное имя листа")
-            if not isinstance(rows, list) or not rows or len(rows) > 3000:
+            if not isinstance(rows, list) or not rows or len(rows) > 20001:
                 raise GuestError("Недопустимое количество строк")
             sheet_names.add(name.casefold())
             sheet = workbook.create_sheet(name)
             sheet.freeze_panes = "A2"
-            for row in rows:
+            for number, row in enumerate(rows, 1):
                 if not isinstance(row, list) or not 1 <= len(row) <= 60:
                     raise GuestError("Строка должна быть массивом до 60 ячеек")
+                remaining -= len(row)
+                if remaining < 0:
+                    raise GuestError("Превышен бюджет ячеек")
                 for col in row:
                     if (col is not None and type(col) not in (str, int, float, bool)
                             or isinstance(col, str) and (len(col) > 4000 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", col))
@@ -79,7 +83,7 @@ def create_workbook(result, path):
                 sheet.append(row)
                 for index, value in enumerate(row, 1):
                     if isinstance(value, str):
-                        sheet.cell(sheet.max_row, index).data_type = "s"
+                        sheet.cell(number, index).data_type = "s"
         workbook.save(path)
     finally:
         workbook.close()
@@ -224,6 +228,31 @@ class IntelligentOrders:
         except (CodexError, OSError, ValueError, GuestError, OrderError, ResearchError, KeyError, TypeError, AttributeError) as exc:
             return self.orders.result(order_id, "needs_review", None, None, str(exc)[:240])
 
+    async def independent_workbook(self, directory, source, brief, criteria, commitments):
+        from .quality import workbook_values
+        data = await drain_thread(workbook_values, source)
+        raw = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",",":")).encode()
+        reference = Material("source.json", raw)
+        sample = {name: {"rows":len(rows)-1, "sample":table_context(rows[:4])} for name, rows in data.items()}
+        plan = await self.ask("execution",
+            "Ты независимый QA. Без доступа к коду и ответу исполнителя составь контрольный расчёт по ТЗ. "
+            "Полная исходная книга прочитана в /data/source.json как объект имя листа -> массив строк с заголовком. "
+            "Напиши Python stdlib для WASI, только чтение этого JSON. Никакой сети, внешних пакетов и записи. "
+            "Напечатай ровно JSON {sheets:{имя: [заголовок, ...строки]}, facts:{...}}. "
+            "В sheets воспроизведи независимо все требуемые листы, включая явно обещанные, в исходном порядке "
+            "для переносимых данных. В facts измерь спорные случаи из uncertainties на всех входных данных, "
+            "только компактные счётчики, без персональных данных. Не объявляй решение о приёмке.",
+            {"brief":brief, "criteria":criteria, "agreed_messages":commitments, "workbook":sample}, SCRIPT)
+        script = plan["code"].encode()
+        publish(self.orders.confined(directory / "qa" / "recalculate.py", directory / "qa"), script)
+        runner = self.guest or await drain_thread(PythonGuest)
+        value = await drain_thread(runner.run, plan["code"], (reference,))
+        facts = value.get("facts", {})
+        if not isinstance(facts,dict) or len(encode(facts)) > 4000:
+            raise OrderError("Некорректные сведения контрольного расчёта")
+        return {"sheets":value["sheets"], "facts":facts, "source_sha256":source.checksum,
+                "script_sha256":hashlib.sha256(script).hexdigest(), "input_rows":{k:v["rows"] for k,v in sample.items()}}
+
     async def _run(self, order_id, directory, brief, spec, request_hashes, inputs, report):
         seeds = spec.get("seeds", [])
         names = spec["attachments"]
@@ -337,7 +366,40 @@ class IntelligentOrders:
         if guest_kind == "fixture" and not self.store.simulation:
             raise OrderError("Исполнитель без изоляции запрещён")
         build_fingerprint = fingerprint_of([fingerprint, source_lookup, guest_kind])
-        qa_policy = fingerprint_of([contract_checks, intake_result.get("acceptance"), semantic_qa, bool(self.verify)])
+        calculation = None
+        commitments = []
+        if (self.store.simulation and semantic_qa and guest_kind=="wasi-memory-v3" and format_=="xlsx"
+                and len(files)==1 and files[0].suffix==".xlsx"):
+            if self.store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sandbox_dialog'"):
+                commitments = [r["body"] for r in self.store.query(
+                    """SELECT body FROM messages m JOIN sandbox_dialog d ON m.id=d.message_id
+                       WHERE m.order_id=? AND d.event_key LIKE '%/reply-%' ORDER BY m.id""",
+                    (order_id.split("-r",1)[0],))]
+            criteria = intake_result["acceptance"]
+            ctx = {"source":files[0].checksum,"criteria":criteria,"commitments":commitments}
+            independent = await self.dag.execute(f"{order_id}/recalculate/{fingerprint_of([fingerprint,ctx])}", [
+                Node("reference", "QA", lambda _: self.independent_workbook(directory, files[0], brief,
+                                                                            criteria, commitments), context=ctx)])
+            calculation = independent["reference"]
+            if calculation["source_sha256"] != files[0].checksum:
+                raise OrderError("Изменился источник контрольного расчёта")
+            inputs.verify(compare_original_bytes=True)
+        qa_policy = fingerprint_of([contract_checks, intake_result.get("acceptance"), semantic_qa, bool(self.verify),
+                                    "runtime-evidence-v4"] if semantic_qa else
+                                   [contract_checks, intake_result.get("acceptance"), semantic_qa, bool(self.verify)])
+        if calculation:
+            baseline = None
+            if spec.get("revision")==2 and order_id.endswith("-r2") and self.store.query(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sandbox_deliveries'"):
+                original = order_id[:-3]
+                receipt = self.store.query("""SELECT digest FROM sandbox_deliveries WHERE case_id=? AND revision=1
+                         AND verdict='revision_requested'""", (original,))
+                if not receipt:
+                    raise OrderError("Нет подтверждённой предыдущей передачи")
+                from .quality import prior_workbook
+                baseline = await drain_thread(prior_workbook, self.orders.workspace(original), receipt[0]["digest"])
+            qa_policy = fingerprint_of([qa_policy, calculation, "workbook-operations-v4", baseline] if baseline
+                                       else [qa_policy, calculation, "workbook-operations-v4"])
         local_files = [path for path in files if path != research]
         sample_size = min(1600, 6000 // max(1, len(local_files)))
         preview = {path.name: file_context(path, sample_size) for path in local_files}
@@ -363,6 +425,11 @@ class IntelligentOrders:
             payload = {"brief": brief, "developer_task": plan["developer"], "data_task": plan["data"],
                        "inputs_preview": preview, "previous_script": previous or "", "defects": reasons}
 
+            if calculation and (turn > 1 or not self.store.query(
+                    """SELECT 1 FROM agent_tasks WHERE order_id=? AND role='Developer' AND attempt=1 AND state='done'
+                       AND json_extract(input,'$.inputs.context.delivery_requirements') IS NULL""", (order_id,))):
+                payload["delivery_requirements"] = commitments
+                payload["runtime"] = "До 20001 строки на лист. При несжатом исходном XLSX сохраняется метод упаковки."
             async def develop(_):
                 return await self.task(order_id, author, turn, "Исправить инструмент" if turn > 1 else "Подобрать инструмент",
                                      {"from": "QA" if turn > 1 else "Project Manager", "defects": reasons,
@@ -416,6 +483,16 @@ class IntelligentOrders:
                         stream = BytesIO()
                         await drain_thread(create_workbook, value, stream)
                         data = stream.getvalue()
+                        if calculation:
+                            from zipfile import ZipFile, ZIP_STORED
+                            with ZipFile(BytesIO(files[0].data)) as original:
+                                uncompressed = all(t.compress_type == ZIP_STORED for t in original.infolist())
+                            if uncompressed:
+                                target = BytesIO()
+                                with ZipFile(stream) as src, ZipFile(target, "w", compression=ZIP_STORED) as dst:
+                                    for name in src.namelist():
+                                        dst.writestr(name, src.read(name))
+                                data = target.getvalue()
                     else:
                         document = value.get("document")
                         if not isinstance(document, str) or not document.strip() or len(document.encode("utf-8")) > 500000:
@@ -441,10 +518,57 @@ class IntelligentOrders:
                         issues.extend(await drain_thread(self.verify, brief, tuple(files), checked))
                     if semantic_qa and not issues:
                         criteria = intake_result["acceptance"]
-                        review = await self.routes.review(brief, criteria, preview, artifact_preview)
+                        # Independent evidence is read from the captured bytes. Never use the author's summary.
+                        qa_inputs = dict(preview)
+                        allowance = 60000 // max(len(local_files), 1)
+                        for file in local_files:
+                            sanitized = file_context(file, allowance + 1)
+                            qa_inputs[file.name] = {"content": sanitized, "bytes": len(file.data),
+                                                   "truncated": len(sanitized) > allowance,
+                                                   "sha256": file.checksum}
+                        inspected = {"format": checked.suffix, "sha256": checked.checksum,
+                                     "read_back": artifact_preview}
+                        if guest_kind == "wasi-memory-v3":
+                            inspected["execution"] = {"runtime": guest_kind, "network": "disabled: WASI without sockets",
+                                                      "source_files": source_lookup, "script": output["execution"]["script_sha256"]}
+                        if checked.suffix == ".xlsx":
+                            from .quality import reconcile_tables
+                            inspected["comparisons"] = reconcile_tables(qa_inputs, artifact_preview)
+                        if calculation:
+                            from .quality import workbook_values, compare_calculation
+                            actual = await drain_thread(workbook_values, checked)
+                            try:
+                                counts = compare_calculation(calculation["sheets"], actual)
+                            except ValueError as exc:
+                                issues.append(str(exc))
+                                counts = {}
+                            for name, row in counts.items():
+                                if not row["header_match"] or row["missing"] or row["extra"]:
+                                    issues.append(f"Лист {name} расходится с независимым расчётом. {encode(row)} "
+                                        "Сверь преобразования полей, различай исходные данные и вычисляемые результаты.")
+                            inspected["comparisons"] = {"full_independent_recalculation":counts,
+                                "source_evidence":{k:v for k,v in calculation.items() if k!="sheets"},
+                                "agreed_messages":commitments}
+                            from .quality import package_evidence
+                            inspected["comparisons"].update(await drain_thread(package_evidence, checked))
+                            # Only after the independent reference has been calculated. Never submit
+                            # the developer's narrative or code to the reference generator.
+                            from .quality import implementation_evidence
+                            inspected["implementation"] = implementation_evidence(
+                                ctx["script"]["code"], output["execution"]["script_sha256"])
+                            if baseline:
+                                same = {name:rows==actual.get(name) for name,rows in baseline["sheets"].items()}
+                                inspected["comparisons"]["previous_delivery"] = {
+                                    "sha256":baseline["sha256"], "identical_sheets_including_order":same}
+                                inspected["previous_implementation"] = baseline["implementation"]
+                            inspected["comparisons"]["ast_operations"] = True
+                            inspected["comparisons"]["implementation_sha256"] = inspected["implementation"]["sha256"]
+                        review = await self.routes.review(brief, criteria, qa_inputs, inspected)
                         issues.extend(review["defects"])
                         issues.extend("Непроверенный критерий. " + item for item in review["unverified_criteria"])
-                        issues.extend("Неясное ТЗ. " + item for item in criteria["uncertainties"])
+                        write_json(directory / "qa" / f"evidence-v{turn}.json",
+                                   {"artifact": checked.checksum, "policy": qa_policy, "review": review,
+                                    "execution": inspected.get("execution"), "comparisons": inspected.get("comparisons", [])})
                     inputs.verify(compare_original_bytes=True)
                     return {"passed": not issues, "defects": issues, "proof": fingerprint_of([proof, issues])}
 

@@ -73,10 +73,13 @@ def test_cold_start_rechecks_old_drafts(tmp_path):
     agency = Agency(store, [])
     fingerprints = {fingerprint(project)}
     agency._save_analysis(project, fingerprints, {"score": 94, "reason": "Тест"})
-    with pytest.raises(PermissionError, match="COLD START"):
-        store.before_click("sandbox", "07", lambda: False)
-    agency._save_analysis(project, fingerprints, {"score": 95, "reason": "Тест"})
     store.before_click("sandbox", "07", lambda: False)
+    with pytest.raises(PermissionError):
+        store.before_click("sandbox", "07", lambda: False)
+    store.upsert(Project("sandbox", "08", "https://sandbox.invalid/projects/08", "SQL", budget_max=1000))
+    store.offer("sandbox", Proposal("08", "Сверка", "Цена выше бюджета", 1001, 4))
+    with pytest.raises(PermissionError):
+        store.before_click("sandbox", "08", lambda: False)
 
 
 def test_backup_validates_and_restores_without_overwriting(tmp_path):

@@ -178,8 +178,7 @@ def test_full_quota_option_respects_official_limits(tmp_path):
     async def check():
         provider = Provider(tmp_path)
         provider.used, provider.blocked = 72, False
-        with pytest.raises(CodexLimitError, match="внутренний резерв"):
-            await provider.run("simple", "test", {})
+        assert (await provider.run("simple", "test", {})).data == {"ok": True}
         provider.use_full_quota = True
         assert (await provider.run("simple", "test", {})).data == {"ok": True}
         provider.blocked = True

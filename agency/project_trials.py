@@ -113,8 +113,7 @@ async def trial(live=False, primary_reserve=True):
     root = ROOT/"state"/"stage5-trials"
     store = Store(root/"sandbox.sqlite3", simulation=True)
     orders = OrderExecutor(root/"orders",store)
-    model = Codex(ROOT/"skills",trial_primary_reserve=primary_reserve,timeout=240,slot_dir=CODEX_SLOTS,concurrency=1,
-                  daily_limit=lambda:store.settings()["runtime_daily_ai"])
+    model = Codex(ROOT/"skills",trial_primary_reserve=primary_reserve,timeout=240,slot_dir=CODEX_SLOTS,concurrency=1)
     worker = IntelligentOrders(orders,model,None,root/"library",project_runtime=runtime,
                                 project_checks={k:list(v()) for k,(_,_,v) in CASES.items()})
     for label,(files,brief,_) in CASES.items():

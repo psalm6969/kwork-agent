@@ -162,8 +162,7 @@ async def run_worker(agency, executor, local, codex_enabled):
 
 
 async def execute(args, store):
-    codex = Codex(SKILLS, concurrency=store.settings()["max_ai_concurrency"], slot_dir=CODEX_SLOTS,
-                  daily_limit=lambda: store.settings()["daily_ai"])
+    codex = Codex(SKILLS, concurrency=store.settings()["max_ai_concurrency"], slot_dir=CODEX_SLOTS)
     enabled = args.command == "run" and not args.no_ai
     orders = OrderExecutor(ROOT / "orders", store)
     only_local = args.command == "run" and args.intelligent_local

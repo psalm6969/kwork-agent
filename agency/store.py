@@ -679,13 +679,13 @@ class Store:
             max_active = min(2, self.active_limit(settings)) if live else self.active_limit(settings)
             if used >= daily_limit or self.active_count(db) >= max_active:
                 raise PermissionError("Достигнут лимит откликов или заказов")
-            if settings["cold_start"] or live:
-                permitted = db.execute("""SELECT 1 FROM offers o WHERE o.platform=? AND o.project_id=?
-                    AND o.days<=3 AND o.price>=? AND (SELECT score FROM project_analysis a WHERE a.platform=o.platform
-                    AND a.project_id=o.project_id ORDER BY a.created_at DESC LIMIT 1)>=?""",
-                    (platform, project_id, max(500, settings["min_budget"]), max(95, settings["min_score"]))).fetchone()
-                if not permitted:
-                    raise PermissionError("Отклик не соответствует COLD START")
+            # Terms are indicative until negotiation. Recheck financial bounds at debit.
+            permitted = db.execute("""SELECT 1 FROM offers o JOIN projects p
+                ON p.platform=o.platform AND p.id=o.project_id WHERE o.platform=? AND o.project_id=?
+                AND o.days>=1 AND o.price>=? AND o.price<=p.budget_max""",
+                (platform, project_id, max(500 if settings["cold_start"] else 0, settings["min_budget"]))).fetchone()
+            if not permitted:
+                raise PermissionError("Недопустимая цена или срок предложения")
             if platform == "kwork" and not self.simulation:
                 wallet = self._wallet_state(db)
                 if not wallet or not wallet["available"]:
@@ -756,7 +756,7 @@ class Store:
         return self.write("""INSERT OR IGNORE INTO tasks(kind,task_key,payload,priority,available_at,created_at)
                       VALUES(?,?,?,?,?,?)""", (kind, key, json.dumps(payload, ensure_ascii=False), priority, now(), now()))
 
-    def take(self, kinds=None, *, key_prefix=None):
+    def take(self, kinds=None, *, key_prefix=None, order_id=None):
         with self.connection(immediate=True) as db:
             query = """SELECT * FROM tasks WHERE state='pending' AND available_at<=?
                 AND NOT EXISTS(SELECT 1 FROM operator_controls WHERE scope='queue' AND name=tasks.kind AND paused=1)"""
@@ -766,6 +766,9 @@ class Store:
                     return None
                 query += " AND kind IN (" + ",".join("?" for _ in kinds) + ")"
                 args.extend(kinds)
+            if order_id is not None:
+                query += " AND kind='order' AND json_extract(payload,'$.order_id')=?"
+                args.append(order_id)
             if key_prefix:
                 query += " AND substr(task_key,1,?)=?"
                 args.extend((len(key_prefix), key_prefix))

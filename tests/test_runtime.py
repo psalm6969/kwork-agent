@@ -4,7 +4,7 @@ from graphlib import CycleError
 import pytest
 
 from agency.agent_routes import AgentRoutes
-from agency.codex import Codex, CodexLimitError
+from agency.codex import Codex
 from agency.dag import Node, RuntimeJournal, TaskDAG
 from agency.engine import Agency
 from agency.intelligent import create_workbook
@@ -88,12 +88,12 @@ def test_agency_dispatches_two_orders_without_holding_platform_lock(tmp_path):
     asyncio.run(check())
 
 
-def test_shared_slots_and_daily_reservations(tmp_path):
+def test_shared_slots_and_legacy_daily_setting(tmp_path):
     async def check():
         journal = RuntimeJournal(Store(tmp_path / "sandbox.sqlite3", simulation=True))
-        journal.codex_context("m", "low", "sample", {}, daily=1)
-        with pytest.raises(CodexLimitError, match="дневной"):
-            journal.codex_context("m", "low", "sample", {}, daily=1)
+        keys = {journal.codex_context("m", "low", "sample", {}, daily=1) for _ in range(2)}
+        assert len(keys) == 2
+        assert {row["id"] for row in journal.store.query("SELECT id FROM codex_runs")} == keys
         active = peak = 0
 
         class FakeCodex(Codex):

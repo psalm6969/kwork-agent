@@ -8,7 +8,7 @@ import json
 from uuid import uuid4
 
 from .codex import CodexLimitError
-from .store import day_start, now
+from .store import now
 from .privacy import evidence, mask
 
 
@@ -60,12 +60,6 @@ class RuntimeJournal:
     def codex_context(self, model, effort, prompt, schema, daily=None):
         key = uuid4().hex
         with self.store.connection(immediate=True) as db:
-            if daily is not None:
-                boundary = day_start()
-                count = db.execute("SELECT count(*) FROM codex_runs WHERE started_at>=? OR state='starting'", (boundary,)).fetchone()[0]
-                if count >= daily:
-                    reset = (datetime.fromisoformat(boundary) + timedelta(days=1)).timestamp()
-                    raise CodexLimitError("Достигнут внутренний дневной предел Codex", retry_at=reset, launched=False)
             if not self.store.simulation:
                 retention = self.store._settings(db)["journal_retention_days"]
                 boundary = (datetime.fromisoformat(now()) - timedelta(days=max(1, retention))).isoformat(timespec="microseconds")

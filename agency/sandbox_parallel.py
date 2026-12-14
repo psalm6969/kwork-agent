@@ -40,8 +40,7 @@ async def run_parallel(root, skills, cap=3):
         from .store import now
         if store.settings()["ai_paused_until"] > now():
             return {**proof(store), "waiting_quota": store.settings()["ai_paused_until"]}
-    coder = Codex(skills, journal=journal, concurrency=cap, slot_dir=CODEX_SLOTS,
-                  daily_limit=lambda: store.settings()["daily_ai"])
+    coder = Codex(skills, journal=journal, concurrency=cap, slot_dir=CODEX_SLOTS)
     roles = AgentRoutes(coder)
     orders = OrderExecutor(root / "orders", store)
 

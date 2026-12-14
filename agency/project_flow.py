@@ -61,8 +61,7 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
     contract = project_qa.derive(brief, original)
     runtime = worker.project_runtime
     if runtime is None:
-        contract = project_qa.derive(brief, original)
-    runtime = worker.project_runtime = await drain_thread(lambda: ProjectPython(fuel=18_000_000_000))
+        runtime = worker.project_runtime = await drain_thread(lambda: ProjectPython(fuel=18_000_000_000))
     version = fingerprint_of(["project-v1", hashes, archive.checksum, runtime.tools, INSTRUCTION])
     stop = db.path.parent / "stop.flag"
 
@@ -83,14 +82,14 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         if worker.model is None:
             raise OrderError("Model disabled in offline replay")
         if isinstance(worker.model, Codex):
-            if (worker.model.use_full_quota or not worker.model.daily_limit
-                    or getattr(worker.model.journal, "store", None) is not db):
-                raise OrderError("Project requires normal quota controls")
-            quota = await worker.model.inspect(read_quota=True)
-            if (len(quota.get("quota", {})) < 2 or quota.get("limit_reached") is not False
-                    or worker.model.reserved_windows(quota)
+            from .codex import official_limit
+            if getattr(worker.model.journal, "store", None) is not db:
+                raise OrderError("Project requires an isolated run journal")
+            quota = await worker.model.quota()
+            blocked, reset = official_limit(quota)
+            if (blocked or not quota.get("quota") or quota.get("limit_reached") is not False
                     or db.settings()["ai_paused_until"] > now()):
-                raise CodexLimitError("Project quota unavailable or reserved", launched=False)
+                raise CodexLimitError("Квота подписки недоступна", retry_at=reset, launched=False)
         guard()
 
     async def acceptance(_):

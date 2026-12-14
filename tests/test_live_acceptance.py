@@ -95,7 +95,7 @@ def test_operator_requires_explicit_live_acknowledgement(tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_pilot_runs_existing_analysis_review_and_one_offer_with_test_transport(tmp_path, monkeypatch):
+def test_pilot_preserves_score_and_sends_once_with_test_transport(tmp_path, monkeypatch):
     store, owner, pilot = operation(tmp_path)
     submitted = []
 
@@ -154,8 +154,8 @@ def test_pilot_runs_existing_analysis_review_and_one_offer_with_test_transport(t
 
     asyncio.run(run())
     assert submitted == ["98"]
-    assert store.query("SELECT DISTINCT score FROM project_analysis") == [{"score": 95}]
+    assert store.query("SELECT DISTINCT score FROM project_analysis") == [{"score": 90}]
     assert store.query("SELECT DISTINCT role FROM dag_runs ORDER BY role") == [
-        {"role": "Analyst"}, {"role": "Project Manager"}]
+        {"role": "Analyst"}]
     assert owner.stopped() and store.settings()["mode"] == "dry_run"
     assert any("Отклик #98" in call.args[0] for call in notice.await_args_list)

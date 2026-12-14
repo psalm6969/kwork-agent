@@ -9,12 +9,13 @@ from pathlib import Path
 from weakref import WeakValueDictionary
 
 from .codex import CodexError, CodexLimitError, route
-from .dag import RolePaused
+from .dag import RolePaused, RuntimeJournal, TaskDAG, Node
+from .assessment import capabilities, resources, economics, PRIVATE
 from .platform import OrderPlatform, PlatformError, access_restricted, Project, Proposal, drain_thread
 from .portfolio_catalog import matches_service, priority_rank
 from .privacy import has_credentials, mask
 from .scout import SCOUT_RECHECK_MINUTES, ScanReport, listing_order, scout_transport, walk_pages
-from .store import day_start, now
+from .store import now
 
 _PROFILE = re.compile(
     r"\b(?:excel|csv|sql|python|pandas|dax|bpmn|uml|erd|api|openapi)\b|google\s*(?:sheets|таблиц)|"
@@ -268,10 +269,7 @@ class Agency:
                 or any(self.store.control_paused("role", role) for role in ("Analyst", "Sales"))
                 or settings["ai_paused_until"] > now()):
             return 0
-        if self.ignore_daily_ai:
-            return 1
-        used = self.store.query("SELECT count(*) AS n FROM usage WHERE created_at>=?", (day_start(),))[0]["n"]
-        return max(0, settings["daily_ai"] - used)
+        return 1
 
     def schedule_analysis(self):
         if not self._available_jobs():
@@ -315,13 +313,13 @@ class Agency:
             self.store.save_scout_run(self.last_scout_report)
         return queued
 
-    async def process_one(self, only=None):
+    async def process_one(self, only=None, *, order_id=None):
         settings = self.store.settings()
         if self.stopped() or settings["halted"] or settings["paused"] or self.store.control_paused("role", "CEO"):
             return False
         kinds = (["analyze"] if self._available_jobs() else []) + (["order"] if self.orders else [])
         task = self.store.take([kind for kind in kinds if only is None or kind in only],
-                               key_prefix=self.live.key_prefix if self.live else None)
+                               key_prefix=self.live.key_prefix if self.live else None, order_id=order_id)
         if not task:
             return False
         try:
@@ -457,11 +455,49 @@ class Agency:
                 details[f"{platform}/{project_id}"] = (source, fingerprint(project_from(observed[0]), analyzer), current)
         if not details:
             return
+        rows, missing = [], {}
+        # Reuse only matching card + original analyst version in the offline marketplace.
+        for key, (source, previous, current) in details.items():
+            prior = []
+            if self.store.simulation and getattr(self, "reuse_assessments", False):
+                legacy = fingerprint(source, getattr(self.codex, "legacy_analysis_version", self.codex.analysis_version)())
+                prior = self.store.query("""SELECT result FROM project_analysis
+                    WHERE platform=? AND project_id=? AND fingerprint=?""", (source.platform, source.id, legacy))
+            if prior:
+                row = json.loads(prior[0]["result"])
+                if row["project_id"] != key:
+                    raise CodexError("ID сохранённой оценки не совпадает с проектом")
+                draft = row.get("draft")
+                if not isinstance(draft, dict) or PRIVATE.search(str(draft.get("body", ""))):
+                    missing[key] = details[key]
+                else:
+                    rows.append(row)
+            else:
+                missing[key] = details[key]
+        if missing and self.store.simulation and getattr(self, "reuse_assessments", False):
+            # Cache completed batches across interruptions by card and analysis version.
+            inputs = [(key, record[2]) for key, record in missing.items()]
+            identity = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+            journal = getattr(self.codex, "journal", None) or RuntimeJournal(self.store)
+            result = await TaskDAG(journal).execute("bid-analysis/" + identity, [
+                Node("analysis", "Analyst", lambda _: self._assess(missing), context=inputs)])
+            rows.extend(result["analysis"])
+        elif missing:
+            rows.extend(await self._assess(missing))
+        for row in rows:
+            source, previous, current = details[row["project_id"]]
+            row["economics"] = economics(self, source, row.get("draft"), row.get("estimate"))
+            self._save_analysis(source, {previous, current}, row)
+
+    async def _assess(self, details):
+        if getattr(self.codex, "_quota_cache", False) is None:
+            await self.codex.quota()
         redact = pilot_text if self.live else mask
         payload = [
             {"project_id": key, "title": redact(p.title)[:180],
              "description": redact(p.description)[:2500],
-             "desired_budget": p.budget_min, "maximum_budget": p.budget_max}
+             "desired_budget": p.budget_min, "maximum_budget": p.budget_max,
+             "economics": economics(self, p), "resources": resources(self), "executor": capabilities(self)}
             for key, (p, _, _) in details.items()
         ]
         model, effort = route("analysis" if any(len(item["description"]) > 1700 for item in payload) else "simple")
@@ -487,15 +523,14 @@ class Agency:
         returned = [row.get("project_id") for row in rows]
         if any(not isinstance(key, str) for key in returned) or len(returned) != len(details) or set(returned) != set(details):
             raise CodexError("Полученные ID проектов не совпадают с пакетом")
-        if self.live:
-            rows = await self.live.review_batch(rows, details)
-        for row in rows:
-            source, previous, current = details[row["project_id"]]
-            self._save_analysis(source, {previous, current}, row)
+        return rows
 
     def _analyzer_version(self):
         cache_key = getattr(self.codex, "analysis_version", None)
         version = cache_key() if callable(cache_key) else type(self.codex).__name__
+        if callable(cache_key):
+            profile = json.dumps(capabilities(self), ensure_ascii=False, sort_keys=True)
+            version += ":proposal-first-v3:" + hashlib.sha256(profile.encode()).hexdigest()[:12]
         return f"{version}:limited-pm-v1" if self.live else version
 
     def _cached(self, platform, project_id, digest):
@@ -521,17 +556,22 @@ class Agency:
             db.execute("UPDATE projects SET status='analyzed',reason=? WHERE platform=? AND id=? AND status<>'offered'",
                        (reason, project.platform, project.id))
         draft = row.get("draft")
+        if (row.get("estimate") or {}).get("outlook") == "unviable":
+            self.store.event("Экономика заказа", f"{project.platform}/{project.id}: невыгодно по оценке Analyst")
+            return
         settings = self.store.settings()
-        if score < max(settings["min_score"], 95 if settings["cold_start"] else 0) or not isinstance(draft, dict):
+        if not isinstance(draft, dict):
             return
         title, body, price, days = (draft.get(k) for k in ("title", "body", "price", "days"))
+        if isinstance(body, str) and not body.lstrip().startswith("Предварительное предложение."):
+            body = "Предварительное предложение. Объём, цену и срок подтвержу после уточнения условий. " + body
         if (not isinstance(title, str) or not isinstance(body, str)
                 or not 5 <= len(title.strip()) <= 80 or not 100 <= len(body.strip()) <= 2000
                 or type(price) is not int or type(days) is not int
                 or not self.store.settings()["min_budget"] <= price <= (project.budget_max or 0)
-                or not 1 <= days <= (3 if settings["cold_start"] else 30)
+                or days < 1
                 or any(pattern.search(title + "\n" + body) for pattern in (_CONTACT, _RISKY))
-                or has_credentials(title + "\n" + body)):
+                or PRIVATE.search(title + " " + body) or has_credentials(title + "\n" + body)):
             self.store.event("Нужна проверка черновика", f"{project.platform}/{project.id}")
             return
         if self.store.offer(project.platform, Proposal(project.id, title.strip(), body.strip(), price, days), fingerprint(project)):
@@ -551,17 +591,17 @@ class Agency:
             rows = self.store.query("""SELECT o.*,p.title AS project_title,p.description AS project_description
                 FROM offers o JOIN projects p ON p.platform=o.platform AND p.id=o.project_id
                 WHERE o.status=? AND o.attempted_at IS NULL AND o.created_at>=? AND o.price>=?
-                AND (p.status='analyzed' OR (?=1 AND p.status='candidate')) AND (?=0 OR (o.days<=3 AND (SELECT a.score FROM project_analysis a
-                    WHERE a.platform=o.platform AND a.project_id=o.project_id ORDER BY a.created_at DESC LIMIT 1)>=?))
-                ORDER BY CASE WHEN ?=1 THEN coalesce((SELECT coalesce(
-                    json_extract(a.result,'$.secondary_review.original_score'),a.score) FROM project_analysis a
-                    WHERE a.platform=o.platform AND a.project_id=o.project_id ORDER BY a.created_at DESC LIMIT 1),0) ELSE 0 END DESC,
-                    CASE WHEN ?=1 AND o.days<=2 AND o.price BETWEEN 500 AND 3000 THEN 0 ELSE 1 END,
-                    o.created_at LIMIT 40""", ("approved" if semi else "draft", settings["auto_since"],
-                    settings["min_budget"], live, settings["cold_start"], max(95, settings["min_score"]), live, settings["cold_start"]))
+                AND (p.status='analyzed' OR (?=1 AND p.status='candidate'))
+                AND o.days>=1 AND o.price<=p.budget_max
+                ORDER BY CASE WHEN ?=1 AND o.days<=2 AND o.price BETWEEN 500 AND 3000 THEN 0 ELSE 1 END,
+                    coalesce((SELECT coalesce(json_extract(a.result,'$.secondary_review.original_score'),a.score)
+                    FROM project_analysis a WHERE a.platform=o.platform AND a.project_id=o.project_id
+                    ORDER BY a.created_at DESC LIMIT 1),0) DESC, o.created_at LIMIT 40""",
+                    ("approved" if semi else "draft", settings["auto_since"], settings["min_budget"], live,
+                     settings["cold_start"]))
             row = next((item for item in rows if (sandbox and item["platform"] == "sandbox")
-                        or (not sandbox and (not live or item["platform"] == "kwork")
-                            and supported_for_auto(item["project_title"], item["project_description"]))), None)
+                        or (not sandbox and item["platform"] == "kwork" and (not live or
+                            supported_for_auto(item["project_title"], item["project_description"])))), None)
             if not row:
                 return False
             adapter = self.platforms.get(row["platform"])

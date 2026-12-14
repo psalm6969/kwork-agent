@@ -66,6 +66,18 @@ SCHEMA = object_schema({"projects": {"type": "array", "items": object_schema({
 })}})
 
 
+# Keep the old schema for verifying the fingerprint of pre-review sandbox cards.
+BID_SCHEMA = object_schema({"projects": {"type": "array", "items": object_schema({
+    **SCHEMA["properties"]["projects"]["items"]["properties"],
+    "estimate": object_schema({
+        "complexity": {"type": "string", "enum": ["low", "medium", "high", "unknown"]},
+        "hours_low": {"type": ["integer", "null"]}, "hours_high": {"type": ["integer", "null"]},
+        "calls_low": {"type": ["integer", "null"]}, "calls_high": {"type": ["integer", "null"]},
+        "outlook": {"type": "string", "enum": ["viable", "uncertain", "unviable"]},
+    }),
+})}})
+
+
 def command():
     binary = shutil.which("codex.exe")
     if binary:
@@ -98,7 +110,7 @@ def official_limit(quota):
     exhausted = [window for window in windows if window["used_percent"] >= 100]
     hit = bool(exhausted or quota.get("limit_reached"))
     reset = max((window["resets_at"] for window in (exhausted or windows)
-                 if window["resets_at"] and window["resets_at"] > time.time()), default=None) if hit else None
+                 if window.get("resets_at") and window["resets_at"] > time.time()), default=None) if hit else None
     return hit, reset
 
 
@@ -115,7 +127,7 @@ class Codex:
         self._slots = asyncio.Semaphore(concurrency)
         self.concurrency = concurrency
         self.slot_dir = slot_dir
-        self.daily_limit = daily_limit
+        self.daily_limit = None  # legacy constructor argument, no local daily cap
         self._quota_lock = asyncio.Lock()
         self._login_lock = asyncio.Lock()
         self._login_ok_by = 0
@@ -255,7 +267,7 @@ class Codex:
 
     async def quota(self):
         async with self._quota_lock:
-            if self._quota_cache is None or time.monotonic() - self._quota_cache[0] > 120:
+            if self._quota_cache is None or time.monotonic() - self._quota_cache[0] > 30:
                 try:
                     result = await self.inspect(read_quota=True)
                 except CodexError:
@@ -290,9 +302,8 @@ class Codex:
             await asyncio.sleep(0.15)
 
     def reserved_windows(self, quota):
-        trial = not self.trial_primary_reserve and getattr(getattr(self.journal, "store", None), "simulation", False)
-        return [window for name, window in quota.get("quota", {}).items()
-                if window["used_percent"] >= (100 if trial and name == "primary" else 70)]
+        # Backward-compatible diagnostic. Only the official provider limit stops calls.
+        return []
 
     async def run(self, task, prompt, schema, *, role_skills=()):
         async with self._slots, self.host_slot():
@@ -315,10 +326,8 @@ class Codex:
             blocked, reset = official_limit(quota)
             if blocked:
                 raise CodexLimitError("Официальный лимит Codex исчерпан", retry_at=reset, launched=False)
-            reserved = self.reserved_windows(quota)
-            if reserved and not self.use_full_quota:
-                reset = max((w["resets_at"] or 0 for w in reserved), default=0)
-                raise CodexLimitError("Достигнут внутренний резерв подписки", retry_at=reset or None, launched=False)
+            if not quota.get("quota") or quota.get("limit_reached") is not False:
+                raise CodexLimitError("Не удалось проверить квоту подписки", launched=False)
             (root / "schema.json").write_text(json.dumps(schema), encoding="utf-8")
             for name in role_skills:
                 skill = self.skills_root / name / "SKILL.md"
@@ -337,8 +346,7 @@ class Codex:
                 "--output-last-message", str(result), "-",
             ]
             if self.journal:
-                daily = self.daily_limit() if self.daily_limit and not self.use_full_quota else None
-                key = self.journal.codex_context(model, effort, prompt, schema, daily=daily)
+                key = self.journal.codex_context(model, effort, prompt, schema)
                 trace = lambda **fields: self.journal.codex_update(key, **fields)
             else:
                 trace = None
@@ -386,8 +394,9 @@ class Codex:
 
         task = "analysis" if any(len(item["description"]) > 1700 for item in projects) else "simple"
         cards = [{**item, "verified_demos": relevant(item["title"] + " " + item["description"])} for item in projects]
-        prompt = self.analysis_rules() + "\nДанные проектов JSON:\n" + model_context(cards)
-        return await self.run(task, prompt, SCHEMA)
+        from .assessment import GUIDANCE
+        prompt = self.analysis_rules() + GUIDANCE + "\nДанные проектов JSON:\n" + model_context(cards)
+        return await self.run(task, prompt, BID_SCHEMA)
 
     def analysis_rules(self):
         role_skills = ("kwork-project-analysis", "kwork-sales")
@@ -403,7 +412,7 @@ class Codex:
             "Релевантный verified_demos можно упомянуть как демонстрацию. Он не доказывает коммерческий опыт или доступ к чужому сервису. "
             "Не обещай работу, которую нельзя проверить. Оценка 0–100 описывает выполнимость. "
             "Для неизвестных бюджета, объёма или доступа снижай уверенность, указывай вопросы, "
-            "draft=null при существенной неопределённости. Соблюдай ID и верни один объект на входную строку. "
+            "draft=null при невыполнимости или отсутствии допустимого предварительного предложения. Не отказывай только из-за вопроса, который можно уточнить до принятия заказа. Соблюдай ID и верни один объект на входную строку. "
             "Отметь риски исполнения и неопределённость рентабельности, если не известны трудозатраты или комиссия. "
             "Профиль: Python/pandas/SQL, Excel, Google Sheets, аналитика данных и системная аналитика. "
             "Цена в рублях, срок в целых днях. Не превышай допустимый бюджет и не выдавай срок жизни "
@@ -411,6 +420,12 @@ class Codex:
         )
 
     def analysis_version(self):
+        import hashlib
+        from .assessment import GUIDANCE
+        return hashlib.sha256((self.legacy_analysis_version() + GUIDANCE +
+                               json.dumps(BID_SCHEMA, sort_keys=True)).encode()).hexdigest()
+
+    def legacy_analysis_version(self):
         import hashlib
         from .portfolio_catalog import CASES
 

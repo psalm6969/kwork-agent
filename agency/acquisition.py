@@ -167,7 +167,7 @@ class Acquisition:
             if project.id != listing.id or project.platform != listing.platform:
                 raise PlatformError("Источник вернул другую карточку")
             score, difficulty, prospect, draft = draft_for(project, self.settings, self.budget_max)
-            ready = bool(draft and score >= max(95, self.settings["min_score"]))
+            ready = bool(draft)
             self.store.write("""INSERT INTO acquisition_cards VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(platform,id) DO UPDATE SET fingerprint=excluded.fingerprint,title=excluded.title,url=excluded.url,
                 last_seen=excluded.last_seen,budget=excluded.budget,score=excluded.score,complexity=excluded.complexity,

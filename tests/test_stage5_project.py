@@ -73,16 +73,16 @@ else: raise AssertionError
         ContainerProject("python:latest")
 
 
-def test_quota_only_for_simulation():
+def test_only_official_quota_blocks_in_either_mode():
     journal = SimpleNamespace(store=SimpleNamespace(simulation=True))
     model = Codex(".",journal=journal,trial_primary_reserve=False)
     q = {"quota":{"primary":{"used_percent":76},"secondary":{"used_percent":20}}}
     assert model.reserved_windows(q) == []
     journal.store.simulation = False
-    assert model.reserved_windows(q)
+    assert not model.reserved_windows(q) and not official_limit(q)[0]
     journal.store.simulation = True
     q["quota"]["secondary"]["used_percent"] = 70
-    assert model.reserved_windows(q) == [q["quota"]["secondary"]]
+    assert not model.reserved_windows(q) and not official_limit(q)[0]
     q["quota"]["primary"].update(used_percent=100,resets_at=None)
     assert official_limit(q)[0]
 

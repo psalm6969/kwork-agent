@@ -26,9 +26,9 @@ MENU = (
 OPERATOR = {key for _, key in MENU} | {"start", "logs", "set", "action", "request_action", "offer_review",
                                        "acquisition", "queues", "agent", "task", "why", "pause", "manual", "drain", "file",
                                        "modes", "connects", "live", "scout", "scout_settings", "scout_history"}
-BOUNDS = {"min_budget": (500, 10_000_000), "min_score": (85, 100), "daily_offers": (0, 30),
-          "journal_retention_days": (1, 365), "daily_ai": (0, 10), "max_active_orders": (1, 5), "scan_minutes": (5, 1440),
-          "notify_minutes": (5, 1440), "max_ai_concurrency": (1, 16), "runtime_daily_ai": (0, 30),
+BOUNDS = {"min_budget": (500, 10_000_000), "daily_offers": (0, 30),
+          "journal_retention_days": (1, 365), "max_active_orders": (1, 5), "scan_minutes": (5, 1440),
+          "notify_minutes": (5, 1440), "max_ai_concurrency": (1, 16),
           "scout_depth": (1, 10)}
 
 
@@ -680,7 +680,7 @@ class Telegram:
             return f"Приоритетные категории · {', '.join(categories) or 'без приоритета'}."
         if key == "cold_start" and value in {"on", "off"}:
             self.store.update(cold_start=value == "on")
-            return f"COLD START: {value}. При включении: от 500 ₽, оценка не ниже 95, не больше двух активных заказов."
+            return f"COLD START: {value}. При включении: от 500 ₽, оценка для ранжирования, не больше двух активных заказов."
         if key in BOUNDS and value.isdecimal():
             minimum, maximum = BOUNDS[key]
             if minimum <= int(value) <= maximum:
