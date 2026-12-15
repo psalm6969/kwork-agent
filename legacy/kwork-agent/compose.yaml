@@ -1,0 +1,22 @@
+services:
+  agent:
+    build: .
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DB_PATH: /app/data/agent.sqlite3
+      PROFILE_PATH: /app/profile.yaml
+    volumes:
+      - agent-data:/app/data
+      - ./profile.yaml:/app/profile.yaml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  agent-data:

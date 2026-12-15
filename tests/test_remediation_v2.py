@@ -90,7 +90,7 @@ def test_order_exchange_and_ledger_in_production_chromium(tmp_path, monkeypatch)
                     "/manage_orders": '<main><a href="/track?id=17">Пример</a></main>',
                     "/inbox": '<main><a href="/inbox/test-user">Пример</a></main>',
                     "/inbox/test-user": f"<main>{controls}</main>",
-                    "/track?id=17": f"""<main data-order-id="17" data-order-state="{state}" data-price-kopecks="10000">
+                    "/track?id=17": f"""<main data-order-id="17" data-order-state="{state}" data-price-kopecks="10000" data-net-kopecks="10000">
                        <div data-order-brief>Сделать сводку продаж и проверить итог по CSV.</div>
                        <a data-attachment-id="a1" href="/fixture.csv" download="input.csv">input.csv</a>
                        <script>

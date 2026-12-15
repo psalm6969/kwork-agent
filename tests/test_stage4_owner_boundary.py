@@ -29,7 +29,7 @@ def test_codex_subprocess_boundary(tmp_path, monkeypatch):
         monkeypatch.setenv(key, value)
     client = codex.Codex(tmp_path / "skills")
     monkeypatch.setattr(client, "check_login", AsyncMock(return_value=True))
-    monkeypatch.setattr(client, "quota", AsyncMock(return_value={}))
+    monkeypatch.setattr(client, "quota", AsyncMock(return_value={"quota": {"primary": {"used_percent": 0}}, "limit_reached": False}))
     monkeypatch.setattr(codex, "command", lambda: ["fixture"])
     launches = []
 
