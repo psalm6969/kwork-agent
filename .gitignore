@@ -39,7 +39,6 @@ __pycache__/
 /FIRST_ORDER_RUNBOOK.md
 /KWORK_CONNECTS_CHECK.md
 /LIVE_ACCEPTANCE*.md
-/PROGRESS.md
 /READINESS.md
 /RECHECK_REPORT.md
 /REGRESSION_V2_RESULTS.md
@@ -56,3 +55,43 @@ __pycache__/
 !/audit_v3/fix_verification/
 /portfolio/account/
 /готовые-кворки/
+# Local credentials, profiles, test output and recovery snapshots
+**/.envrc
+**/.auth/
+**/.codex/
+**/.venv/
+**/node_modules/
+**/browser-profile/
+**/chromium-profile/
+**/playwright-chromium/
+**/stage0-chrome/
+**/User Data/
+**/Network/Cookies*
+**/Web Data
+**/cookies*.json
+**/storage_state*.json
+**/auth.json
+**/credentials*.json
+**/secrets.json
+**/secrets.yaml
+**/secrets.toml
+**/secrets.yml
+**/backups/
+**/logs/
+*.bak
+*.backup
+*.dump
+*.pfx
+*.p12
+*.session
+*.session-*
+*.zip
+*.tar
+*.tar.gz
+*.7z
+*.vhdx
+*.tmp
+.coverage*
+htmlcov/
+.mypy_cache/
+.ruff_cache/

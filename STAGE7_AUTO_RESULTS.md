@@ -1,5 +1,7 @@
 # Этап 7. Автономная очередь Sandbox после смены правил
 
+**Граница результата.** Версия зафиксирована в [stage7-stable](https://github.com/psalm6969/kwork-agent/tree/stage7-stable). Все суммы виртуальные. В ходе испытаний разработчик менял общие механизмы и возобновлял очередь. [Отдельный контроль](STAGE7_CONTROL_RESULTS.md) не подтвердил непрерывный FULL AUTO. Имена и SHA-256 передач приведены для сверки локальных копий. Архивы, книги покупателей и рабочие базы не публикуются.
+
 14 декабря 2026 года, Москва. Основа main 03847af3a1db25aef9e28c445b5a86d34640634a с изменениями в рабочем каталоге. Предыдущие испытания описаны отдельно в STAGE7_RESULTS.md и STAGE7_RESUME_RESULTS.md.
 
 **Оплачено 3 из 6 предложенных проектов.** Выручка 7100 ₽, комиссия 710 ₽, остаток 6390 ₽ в виртуальном учёте. Реальные расходы и поступления 0 ₽. Все три бесплатных коннекта Sandbox использованы. Программа не пополняла кошелёк и не переносила туда баланс Kwork.
@@ -34,12 +36,12 @@
 
 | Передача | SHA-256 |
 |---|---|
-| [29-v1-report.xlsx](state/sandbox/stage7-auto/buyer/29-v1-report.xlsx) | `298190b3c32b4472c03bb0994329aece8aaa647d0a35d4bf156684a275c857d2` |
-| [29-v2-report.xlsx](state/sandbox/stage7-auto/buyer/29-v2-report.xlsx) | `97a55764f262be16b2d9fa8f2d4f74f5f884a1f27a44fe5921fa4c4f47eb29a3` |
-| [31-v1-report.xlsx](state/sandbox/stage7-auto/buyer/31-v1-report.xlsx) | `beecfd8a03409f697ba1ddaa06b4bd61776f3c27ff50639ec6aa12205b6664da` |
-| [31-v2-report.xlsx](state/sandbox/stage7-auto/buyer/31-v2-report.xlsx) | `861b5f4b0463e5cb985701a6accf740cc4a6a9e59700bcf040e47ecb3c3d56de` |
-| [33-v1-project.zip](state/sandbox/stage7-auto/buyer/33-v1-project.zip) | `92e673ae76d8054fa86b3c6a3e2cebd7cc4e6117d4198798f26724314fe9e608` |
-| [33-v2-project.zip](state/sandbox/stage7-auto/buyer/33-v2-project.zip) | `952dc0cafb622ccd5974a5a5fed2aa1d97956ac8ea86e7f733aae66ecb3898f9` |
+| `29-v1-report.xlsx` | `298190b3c32b4472c03bb0994329aece8aaa647d0a35d4bf156684a275c857d2` |
+| `29-v2-report.xlsx` | `97a55764f262be16b2d9fa8f2d4f74f5f884a1f27a44fe5921fa4c4f47eb29a3` |
+| `31-v1-report.xlsx` | `beecfd8a03409f697ba1ddaa06b4bd61776f3c27ff50639ec6aa12205b6664da` |
+| `31-v2-report.xlsx` | `861b5f4b0463e5cb985701a6accf740cc4a6a9e59700bcf040e47ecb3c3d56de` |
+| `33-v1-project.zip` | `92e673ae76d8054fa86b3c6a3e2cebd7cc4e6117d4198798f26724314fe9e608` |
+| `33-v2-project.zip` | `952dc0cafb622ccd5974a5a5fed2aa1d97956ac8ea86e7f733aae66ecb3898f9` |
 
 Из codex_runs взяты строки с rowid > 4. Четыре прежних вызова, скопированные из stage7-resume, исключены. В новой части журнала 60 вызовов, уникальных thread_id 60. Состояния done × 60. Модели gpt-6-luna low × 28, gpt-6.2-sol medium × 32. По связи codex_runs.task_run с dag_runs.id получено распределение Analyst × 1, Negotiator × 16, Developer × 15, QA × 24, Project Manager × 4.
 
