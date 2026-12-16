@@ -8,7 +8,8 @@ import pytest
 from openpyxl import Workbook, load_workbook
 from agency.codex import Codex
 from agency.engine import eligible
-from agency.orders import OrderError
+from agency.materials import Material
+from agency.orders import OrderError, digest, read_brief_snapshot
 from agency.platform import Proposal, PlatformError
 from agency.project_runtime import unpack
 from agency.sandbox import SandboxRun, TRIALS
@@ -114,13 +115,12 @@ def test_stock_buyer_requires_complete_uncompressed_inline_workbook(rev):
 
 def test_revisions_and_finance_guard(tmp_path):
     # Test the buyer protocol with an in-memory oracle fixture, not an executor result.
-    run=SandboxRun(tmp_path/"test",OFFERS["31"])
+    run=SandboxRun(tmp_path/"test",OFFERS["31"],guest=object())
     award(run)
     first = run.orders.workspace("31")
     async def receipt(rev):
-        f=tmp_path/f"fixture{rev}.xlsx"
-        f.write_bytes(workbook("31",rev))
-        return await run.market.submit_delivery(order_id("31",rev),f,rev,lambda:None)
+        artifact=Material(f"fixture{rev}.xlsx",workbook("31",rev))
+        return await run.market.submit_delivery(order_id("31",rev),artifact,rev,lambda:None)
     with pytest.raises(PlatformError):
         asyncio.run(receipt(2))
     assert asyncio.run(receipt(1))=="revision_requested"
@@ -138,6 +138,42 @@ def test_revisions_and_finance_guard(tmp_path):
     run.settle()
     run.settle()
     assert len(run.store.query("SELECT * FROM finance"))==2
+
+
+def test_delivery_uses_qa_bytes_after_staging_tamper(tmp_path, monkeypatch):
+    run = SandboxRun(tmp_path/"test",OFFERS["31"],guest=object())
+    award(run)
+    home = run.orders.workspace("31")
+    output = home/"output/result.xlsx"
+    approved = workbook("31",1)
+    output.write_bytes(approved)
+    _, _, hashes = read_brief_snapshot(home/"task.md",home/"requirements.json")
+    run.orders.certify("31",home/"qa/result.json",dict(
+        input_snapshot=True,status="qa_passed",file=output.name,sha256=digest(output),
+        inputs={"input/directory.json":digest(home/"input/directory.json")},**hashes))
+    run.store.write("UPDATE orders SET status='qa_passed' WHERE id='31'")
+    changed = workbook("31",1,lambda b: b.create_sheet("Changed"))
+    assert changed != approved
+    submit = run.market.submit_delivery
+
+    async def interfere(order_id, artifact, revision, before_send):
+        (home/"delivery"/output.name).write_bytes(changed)
+        return await submit(order_id,artifact,revision,before_send)
+
+    monkeypatch.setattr(run.market,"submit_delivery",interfere)
+    for _ in range(2):
+        assert asyncio.run(run.agency.deliver_order(run.market,"31",1,approved=True)) == "revision_requested"
+        receipt, = run.store.query("SELECT * FROM sandbox_deliveries")
+        assert receipt["digest"] == digest(output)
+        assert (run.root/"buyer"/receipt["name"]).read_bytes() == approved
+        assert output.read_bytes() == approved
+    with pytest.raises(PlatformError):
+        asyncio.run(submit("31",output,1,lambda:None))
+    with pytest.raises(PlatformError):
+        asyncio.run(submit("31",Material(output.name,changed),1,lambda:None))
+    run.store.write("UPDATE orders SET status='revision_required' WHERE id='31'")
+    with pytest.raises(OrderError):
+        asyncio.run(run.agency.deliver_order(run.market,"31",1,approved=True))
 
 
 def test_material_sizes():

@@ -410,7 +410,8 @@ class Agency:
                 self._check_order_io(adapter, "submit_delivery")
 
             before_send()
-            artifact = await drain_thread(lambda: self.orders.prepare_delivery(order_id, approved=approved))
+            artifact = await drain_thread(lambda: self.orders.prepare_delivery(
+                order_id, approved=approved, snapshot=adapter.name == "sandbox"))
             async with self._platform_io:
                 return await adapter.submit_delivery(order_id, artifact, revision, before_send)
 

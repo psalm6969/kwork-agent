@@ -17,6 +17,7 @@ from zipfile import BadZipFile
 
 from .codex import CODEX_SLOTS, Codex, CodexError, CodexLimitError, CodexResult, official_limit
 from .engine import Agency
+from .materials import Material, publish
 from .orders import OrderError, OrderExecutor, digest
 from .platform import PlatformError, Project, ProjectPage, Submission
 from .scout import published_at
@@ -313,6 +314,11 @@ class SandboxMarketplace:
             temp.replace(path)
 
     async def submit_delivery(self, order_id, artifact, revision, before_send):
+        if not isinstance(artifact, Material):
+            raise PlatformError("Требуется неизменяемый снимок артефакта")
+        if not artifact.name or Path(artifact.name).name != artifact.name or artifact.name in (".", ".."):
+            raise PlatformError("Недопустимое имя артефакта")
+        checksum = artifact.checksum
         if self.case.id in OFFERS and revision not in (1, 2):
             raise PlatformError("Неизвестная ревизия")
         if revision_id(self.case.id, revision) != order_id:
@@ -322,7 +328,7 @@ class SandboxMarketplace:
             raise PlatformError("Нет согласованного запроса правок")
         prior = self.store.query("SELECT digest,verdict FROM sandbox_deliveries WHERE case_id=? AND revision=?", (self.case.id, revision))
         if prior:
-            if prior[0]["digest"] != digest(artifact):
+            if prior[0]["digest"] != checksum:
                 raise PlatformError("Для этой версии уже зарегистрирован другой файл")
             return prior[0]["verdict"]
         before_send()
@@ -330,15 +336,13 @@ class SandboxMarketplace:
         folder.mkdir(exist_ok=True)
         prefix = self.case.id + "-" if self.clients else ""
         destination = folder / f"{prefix}v{revision}-{artifact.name}"
-        staged = destination.with_suffix(destination.suffix + ".incoming")
-        shutil.copyfile(artifact, staged)
-        staged.replace(destination)
-        if digest(destination) != digest(artifact):
+        publish(destination, artifact.data)
+        if digest(destination) != checksum:
             raise OrderError("Виртуальный заказчик получил другой файл")
         if self.case.id in OFFERS:
             from .sandbox_buyer_checks import accept
             try:
-                ok = await asyncio.to_thread(accept, self.case.id, revision, destination.read_bytes(),
+                ok = await asyncio.to_thread(accept, self.case.id, revision, artifact.data,
                                              getattr(self, "runtime", None))
             except BadZipFile:
                 # A broken delivery belongs to this customer, not the other active orders.
@@ -347,16 +351,17 @@ class SandboxMarketplace:
             verdict = ("revision_requested" if revision == 1 else "accepted") if ok else "customer_rejected"
         elif self.case.scenario == "revision" and revision == 1:
             verdict = "revision_requested"
-        elif self.case.scenario == "result_rejected" or not judge(self.case, destination, revision):
+        elif self.case.scenario == "result_rejected" or not judge(
+                self.case, artifact, revision, self.root / "orders" / self.case.id):
             verdict = "customer_rejected"
         else:
             verdict = "accepted"
         if self.case.id in OFFERS:
             before_send()
-            if digest(destination) != digest(artifact):
-                raise OrderError("Материалы изменились за время независимой проверки")
+        if digest(destination) != checksum:
+            raise OrderError("Материалы изменились за время независимой проверки")
         with self.store.connection(immediate=True) as db:
-            db.execute("INSERT INTO sandbox_deliveries VALUES(?,?,?,?,?)", (self.case.id, revision, destination.name, digest(destination), verdict))
+            db.execute("INSERT INTO sandbox_deliveries VALUES(?,?,?,?,?)", (self.case.id, revision, destination.name, checksum, verdict))
             self.exchange_message(db, f"buyer-delivery-{revision}",
                                   TERMS[self.case.id][4] if self.case.id in TERMS and verdict == "revision_requested"
                                   else "Дополните отчёт новым поставщиком и пересчитайте результат." if verdict == "revision_requested"
@@ -364,7 +369,7 @@ class SandboxMarketplace:
         return verdict
 
 
-def judge(case, artifact, revision):
+def judge(case, artifact, revision, order):
     # Buyer-only acceptance checks. The assistant-facing payload never includes this rubric.
     from . import reusable_tools as tools
     if case.kind == "company_directory":
@@ -388,8 +393,9 @@ def judge(case, artifact, revision):
     if case.kind == "bpmn":
         from defusedxml.ElementTree import parse
 
-        return any(node.get("sourceRef") == "Approve" and node.get("targetRef") == "End"
-                   for node in parse(artifact).getroot().iter())
+        with artifact.open("rb") as source:
+            return any(node.get("sourceRef") == "Approve" and node.get("targetRef") == "End"
+                       for node in parse(source).getroot().iter())
     if case.kind == "erd":
         value = artifact.read_text(encoding="utf-8")
         return "Customer ||--o{ Request" in value and "Request ||--o{ Item" in value
@@ -400,7 +406,6 @@ def judge(case, artifact, revision):
         return "404" in paths["/products/{id}"]["get"]["responses"] and "201" in paths["/products"]["post"]["responses"]
     if case.kind == "intelligent":
         from .sandbox_verification import verify
-        order = artifact.parent.parent / "orders" / case.id
         inputs = list((order / "input").glob("*")) + list((order / "sources").glob("research.json"))
         return not verify(case.id, case.brief, inputs, artifact)
     return "Создаётся уникальный номер" in artifact.read_text(encoding="utf-8")

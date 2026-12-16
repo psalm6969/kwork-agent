@@ -302,7 +302,7 @@ class OrderExecutor:
             raise OrderError("Подтверждённый отчёт QA или файл отсутствует") from None
         return artifact
 
-    def prepare_delivery(self, order_id, *, approved=False):
+    def prepare_delivery(self, order_id, *, approved=False, snapshot=False):
         if not approved:
             raise OrderError("Подготовка выдачи требует подтверждения владельца")
         try:
@@ -313,7 +313,7 @@ class OrderExecutor:
                 publish(destination, output.data)
                 if self.store:
                     self.store.write("UPDATE orders SET status='ready_manual_delivery',updated_at=? WHERE id=?", (now(), order_id))
-                return destination
+                return output if snapshot else destination
         except OSError as exc:
             raise OrderError("Заказ занят или недоступен") from exc
 

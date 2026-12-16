@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from agency.codex import CodexResult, CodexLimitError
 from agency.sandbox import SandboxRun, OFFERS
 from agency.engine import fingerprint
+from agency.materials import Material
 from agency.assessment import economics
 
 
@@ -142,7 +143,7 @@ def test_two_distinct_orders_same_revision_and_filename(tmp_path):
     for case_id, child in restarted.buyers.items():
         path = tmp_path / "bad.xlsx"
         path.write_bytes(case_id.encode())
-        verdict = asyncio.run(child.market.submit_delivery(case_id, path, 1, lambda: None))
+        verdict = asyncio.run(child.market.submit_delivery(case_id, Material(path.name,path.read_bytes()), 1, lambda: None))
         assert verdict == "customer_rejected"
         assert (tmp_path / "buyer" / f"{case_id}-v1-bad.xlsx").read_bytes() == path.read_bytes()
     report = trial_report(tmp_path)

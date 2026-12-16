@@ -6,6 +6,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
+from .materials import Material
+
 
 @dataclass(frozen=True)
 class Project:
@@ -126,7 +128,7 @@ class PagedPlatform(Platform, Protocol):
 
 class OrderPlatform(Platform, Protocol):
     async def receive_attachment(self, order_id: str, target: Path, revision: int) -> None: ...
-    async def submit_delivery(self, order_id: str, artifact: Path, revision: int,
+    async def submit_delivery(self, order_id: str, artifact: Path | Material, revision: int,
                               before_send: Callable[[], None]) -> str: ...
 
 
