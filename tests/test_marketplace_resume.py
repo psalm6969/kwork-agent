@@ -90,10 +90,10 @@ def test_saved_analysis_without_pm(tmp_path):
 def test_quota_and_restart_preserve_queue(tmp_path):
     m = OfflineModel(pause=True)
     run = batch(tmp_path,m,["29","31"])
-    result = asyncio.run(run.run_market())
+    result = asyncio.run(run.run_market(wait_quota=False))
     assert result["waiting_quota"] and set(result["buyers"].values()) == {"analyzing"}
     restarted = batch(tmp_path,m)
-    assert asyncio.run(restarted.run_market())["waiting_quota"]
+    assert asyncio.run(restarted.run_market(wait_quota=False))["waiting_quota"]
     assert {p.id for p in asyncio.run(restarted.market.scan())} == {"29","31"}
     assert m.calls == ["analyze"]
     assert restarted.store.query("SELECT state FROM tasks") == [{"state":"pending"}]
@@ -102,6 +102,189 @@ def test_quota_and_restart_preserve_queue(tmp_path):
     restarted.store.write("UPDATE tasks SET available_at='2000-01-01'")
     assert set(asyncio.run(restarted.run_market(steps=2))["buyers"].values()) == {"negotiating"}
     assert m.calls == ["analyze","analyze"]
+
+
+def virtual_quota_clock(monkeypatch):
+    from agency import engine, sandbox, store, resilience
+
+    class Clock(datetime):
+        point = datetime.now(timezone.utc)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.point.astimezone(tz) if tz else cls.point.replace(tzinfo=None)
+
+    for module in (engine, sandbox, store):
+        monkeypatch.setattr(module, "datetime", Clock)
+    monkeypatch.setattr(resilience, "monotonic", lambda: Clock.point.timestamp())
+    return Clock
+
+
+def test_marketplace_waits_and_resumes_same_queue(tmp_path, monkeypatch):
+    clock = virtual_quota_clock(monkeypatch)
+
+    class Model(OfflineModel):
+        async def analyze(self, payload):
+            self.pause = self.calls.count("analyze") < 2
+            return await super().analyze(payload)
+
+        async def run(self, task, prompt, schema):
+            if "ready" in schema["properties"] and "confirm-unavailable" not in self.calls:
+                self.calls.append("confirm-unavailable")
+                raise CodexLimitError("quota unavailable", launched=False)
+            return await super().run(task, prompt, schema)
+
+    m = Model()
+    run = batch(tmp_path, m, ["31"])
+    ids = []
+    sleeps = []
+
+    async def sleep(delay):
+        assert 0 < delay <= 5
+        pending = run.store.query("SELECT id,state FROM tasks WHERE kind='analyze'")
+        assert len(pending) == 1
+        if "confirm-unavailable" in m.calls:
+            assert pending[0]["state"] == "done"
+            assert m.calls.count("questions") == 1
+            assert not run.store.query("SELECT * FROM sandbox_agreements")
+        else:
+            assert pending[0]["state"] == "pending"
+            assert m.calls.count("analyze") <= 2
+        ids.append(pending[0]["id"])
+        sleeps.append(delay)
+        clock.point += timedelta(seconds=delay)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    result = asyncio.run(run.run_market(steps=4))
+    assert result["buyers"] == {"31": "queued"}
+    assert not result["waiting_quota"]
+    assert m.calls == ["analyze"] * 3 + ["questions", "confirm-unavailable", "confirm"]
+    assert sum(sleeps) >= 1800
+    assert run.store.query("SELECT id,state,attempts FROM tasks WHERE kind='analyze'") == [
+        {"id": ids[0], "state": "done", "attempts": 3}]
+    assert len(set(ids)) == 1
+    assert len(run.store.query("SELECT * FROM sandbox_receipts")) == 1
+
+
+def test_marketplace_stop_during_quota_wait(tmp_path, monkeypatch):
+    m = OfflineModel(pause=True)
+    run = batch(tmp_path, m, ["31"])
+
+    async def sleep(delay):
+        assert 0 < delay <= 5
+        run.agency.stop_file.touch()
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    result = asyncio.run(run.run_market())
+    assert result["halted"] and result["waiting_quota"]
+    assert run.agency.stop_file.exists()
+    assert m.calls == ["analyze"]
+    assert run.store.query("SELECT state,attempts FROM tasks") == [{"state": "pending", "attempts": 1}]
+    assert not run.store.query("SELECT * FROM sandbox_receipts")
+
+
+def test_scheduler_defers_orders_until_quota_is_known(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agency.codex import Codex
+    from agency.engine import Agency
+    from agency.main import scheduler
+    from agency.orders import OrderExecutor
+    from agency.store import Store
+
+    clock = virtual_quota_clock(monkeypatch)
+    store = Store(tmp_path / "state.sqlite3")
+    orders = OrderExecutor(tmp_path / "orders", store)
+    calls, probes, launches = [], [], []
+
+    class Provider(Codex):
+        async def check_login(self):
+            return True
+
+        async def quota(self):
+            probes.append(clock.point)
+            if len(probes) <= 2:
+                return {}
+            return {"limit_reached": False, "quota": {"primary": {"used_percent": 0}}}
+
+        async def _invoke(self, args, **kwargs):
+            from pathlib import Path
+            launches.append(clock.point)
+            Path(args[args.index("--output-last-message") + 1]).write_text('{"ok":true}', encoding="utf8")
+            return 0, b"", b""
+
+    provider = Provider(tmp_path / "skills")
+
+    async def execute(oid):
+        calls.append(oid)
+        result = await provider.run("simple", "fixture", {})
+        assert result.data == {"ok": True}
+        return orders.result(oid, "qa_passed", None, None, "fixture")
+
+    agency = Agency(store, [], codex=provider, orders=orders,
+                    intelligent=SimpleNamespace(run=execute), stop_file=tmp_path / "stop.flag",
+                    external_writes=False)
+    for oid in ("first", "second"):
+        orders.create(oid, "fixture", {"kind": "intelligent"})
+        assert agency.enqueue_order(oid)
+    ids = [r["id"] for r in store.query("SELECT id FROM tasks ORDER BY id")]
+    # Do not involve Scout, browser, backups or Telegram in a queue regression.
+    async def idle():
+        return False
+
+    monkeypatch.setattr(agency, "scan", idle)
+    monkeypatch.setattr(agency, "send_one", idle)
+    monkeypatch.setattr(store, "backup", lambda: None)
+
+    async def sleep(delay):
+        assert delay == 3
+        if not launches:
+            assert set(calls) == {"first"}
+            assert all(r["state"] == "pending" for r in store.query("SELECT state FROM tasks"))
+        elif len(launches) == 2:
+            agency.stop_file.touch()
+        clock.point += timedelta(seconds=delay)
+        assert (clock.point - probes[0]).total_seconds() < 1500
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    asyncio.run(scheduler(agency))
+    assert calls == ["first", "first", "first", "second"]
+    assert len(launches) == 2 and len(probes) == 4
+    assert (probes[1] - probes[0]).total_seconds() >= 600
+    assert (probes[2] - probes[1]).total_seconds() >= 600
+    assert store.query("SELECT id,state,attempts FROM tasks ORDER BY id") == [
+        {"id": ids[0], "state": "done", "attempts": 3},
+        {"id": ids[1], "state": "done", "attempts": 1}]
+    assert agency.stop_file.exists()
+
+
+def test_trial_resumes_queued_order_without_restart(tmp_path, monkeypatch):
+    from agency.orders import OrderResult
+
+    clock = virtual_quota_clock(monkeypatch)
+    run = batch(tmp_path, OfflineModel(), ["31"])
+    assert asyncio.run(run.run_market(steps=4))["buyers"] == {"31": "queued"}
+    task = run.store.query("SELECT id FROM tasks WHERE kind='order'")[0]["id"]
+    calls = []
+
+    async def execute(oid):
+        calls.append(oid)
+        if len(calls) == 1:
+            run.orders.result(oid, "waiting_quota", None, None, "fixture")
+            raise CodexLimitError("quota unavailable", launched=False)
+        run.orders.result(oid, "qa_passed", None, None, "fixture")
+        return OrderResult(oid, "qa_passed", None, None, "fixture")
+
+    async def sleep(delay):
+        assert 0 < delay <= 5
+        assert calls == ["31"]
+        clock.point += timedelta(seconds=delay)
+
+    monkeypatch.setattr(run.agency.intelligent, "run", execute)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    assert asyncio.run(run.run(steps=1))["stage"] == "qa_passed"
+    assert calls == ["31", "31"]
+    assert run.store.query("SELECT id,state,attempts FROM tasks WHERE kind='order'") == [
+        {"id": task, "state": "done", "attempts": 2}]
 
 
 def test_private_economics_not_sent(tmp_path):
@@ -115,7 +298,7 @@ def test_private_economics_not_sent(tmp_path):
     run.agency._save_analysis(card, {fingerprint(card)}, data)
     assert not run.store.query("SELECT * FROM offers")
     run.store.update(ai_paused_until=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat())
-    assert asyncio.run(run.run_market())["waiting_quota"]
+    assert asyncio.run(run.run_market(wait_quota=False))["waiting_quota"]
     assert not m.calls
 
 

@@ -602,7 +602,19 @@ class SandboxRun:
                 store.event(event, "Старые отрицательные вердикты сохранены в журнале DAG")
         return first
 
-    async def run_market(self, *, steps=60, on_progress=None):
+    async def wait_for_quota(self):
+        while True:
+            cfg = self.store.settings()
+            if self.agency.stopped() or cfg["halted"]:
+                return False
+            if cfg["ai_paused_until"] <= now():
+                return True
+            if cfg["paused"] or cfg["draining"]:
+                return False
+            delay = (datetime.fromisoformat(cfg["ai_paused_until"]) - datetime.now(timezone.utc)).total_seconds()
+            await asyncio.sleep(min(5, max(0.001, delay)))
+
+    async def run_market(self, *, steps=60, on_progress=None, wait_quota=True):
         db, agency = self.store, self.agency
         def states():
             return {r["case_id"]: r["stage"] for r in db.query("SELECT case_id,stage FROM sandbox_session")}
@@ -610,10 +622,15 @@ class SandboxRun:
             cfg = db.settings()
             return agency.stopped() or any(cfg[k] for k in ("paused", "halted", "draining")) or cfg["ai_paused_until"] > now()
         waiting = False
-        for _ in range(steps):
+        while steps > 0:
             before = states()
-            if blocked() or all(v in TERMINAL for v in before.values()):
+            if all(v in TERMINAL for v in before.values()):
                 break
+            if wait_quota and not await self.wait_for_quota():
+                break
+            if blocked():
+                break
+            steps -= 1
             if "waiting_connects" in before.values() and self.market.free_connects():
                 db.write("UPDATE sandbox_session SET stage='analyzing' WHERE stage='waiting_connects'")
                 continue
@@ -629,6 +646,9 @@ class SandboxRun:
             elif db.query("SELECT 1 FROM tasks WHERE kind='analyze' AND state IN ('pending','running','held')"):
                 with self.orders.role("Analyst", "marketplace"):
                     progressed = await agency.process_one({"analyze"})
+                if db.settings()["ai_paused_until"] > now():
+                    steps += 1
+                    continue
                 if not progressed:
                     waiting = not agency._available_jobs()
                     break
@@ -670,6 +690,9 @@ class SandboxRun:
             after = states()
             if on_progress:
                 await on_progress(after)
+            if db.settings()["ai_paused_until"] > now():
+                steps += 1
+                continue
             if before == after:
                 break
         return {"buyers": states(), "free_connects": self.market.free_connects(),
@@ -683,7 +706,7 @@ class SandboxRun:
         if not rows or any(row["error"] not in LOCAL_RESERVE_REASONS for row in rows):
             return
         quota = await self.agency.intelligent.model.quota()
-        if quota.get("limit_reached") is not False or official_limit(quota)[0]:
+        if not quota.get("quota") or quota.get("limit_reached") is not False or official_limit(quota)[0]:
             return
         with self.store.connection(immediate=True) as db:
             db.execute("UPDATE settings SET value=? WHERE key='ai_paused_until'", (json.dumps(""),))
@@ -981,8 +1004,7 @@ class SandboxRun:
                     else:
                         reply = await self.buyer_dialogue(revision)
                 except CodexLimitError as exc:
-                    retry = datetime.fromtimestamp(exc.retry_at, timezone.utc) if exc.retry_at else datetime.now(timezone.utc)+timedelta(minutes=10)
-                    self.store.update(ai_paused_until=retry.isoformat())
+                    self.agency.defer_quota(exc)
                     self.store.event("waiting_quota", "Переговоры ожидают доступной квоты")
                     return
                 if self.agency.stopped() or self.store.settings()["halted"]:
@@ -1046,16 +1068,25 @@ class SandboxRun:
         elif stage == "qa_blocked":
             self.market.change("revision_requested", "Повторный запуск исполнителя")
 
-    async def run(self, *, steps=30, on_progress=None):
-        await self.release_local_quota_pause()
-        for _ in range(steps):
+    async def run(self, *, steps=30, on_progress=None, wait_quota=True):
+        if not self.agency.stopped() and not self.store.settings()["halted"]:
+            await self.release_local_quota_pause()
+        while steps > 0:
             old = self.market.state()["stage"]
             if old in TERMINAL or self.agency.stopped() or self.store.settings()["halted"]:
                 break
+            if self.ai and wait_quota and not await self.wait_for_quota():
+                break
+            if self.ai and self.store.settings()["ai_paused_until"] > now():
+                break
+            steps -= 1
             await self.step()
             current = self.status()
             if on_progress and current["stage"] != old:
                 await on_progress(current)
+            if self.ai and self.store.settings()["ai_paused_until"] > now() and wait_quota:
+                steps += 1
+                continue
             if current["stage"] == "waiting_quota" or current["stage"] == old:
                 break
         return self.status()

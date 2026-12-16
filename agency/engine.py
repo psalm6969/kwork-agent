@@ -313,9 +313,19 @@ class Agency:
             self.store.save_scout_run(self.last_scout_report)
         return queued
 
+    def defer_quota(self, exc):
+        current = datetime.now(timezone.utc)
+        reset = datetime.fromtimestamp(exc.retry_at, timezone.utc) if exc.retry_at else current + timedelta(minutes=60 if exc.launched else 10)
+        later = max(reset, current + timedelta(minutes=10)).isoformat(timespec="microseconds")
+        later = max(later, self.store.settings()["ai_paused_until"])
+        self.store.update(ai_paused_until=later)
+        return later
+
     async def process_one(self, only=None, *, order_id=None):
         settings = self.store.settings()
         if self.stopped() or settings["halted"] or settings["paused"] or self.store.control_paused("role", "CEO"):
+            return False
+        if settings["ai_paused_until"] > now():
             return False
         kinds = (["analyze"] if self._available_jobs() else []) + (["order"] if self.orders else [])
         task = self.store.take([kind for kind in kinds if only is None or kind in only],
@@ -339,10 +349,7 @@ class Agency:
                 return True
             await self._analyze(task["payload"])
         except CodexLimitError as exc:
-            current = datetime.now(timezone.utc)
-            reset = datetime.fromtimestamp(exc.retry_at, timezone.utc) if exc.retry_at else current + timedelta(hours=1)
-            later = max(reset, current + timedelta(minutes=10)).isoformat(timespec="microseconds")
-            self.store.update(ai_paused_until=later)
+            later = self.defer_quota(exc)
             self.store.finish(task["id"], "pending", "Ожидание доступности Codex", later)
             self.store.event("Лимит Codex", "Очередь сохранена. Проверка доступности после паузы.")
         except RolePaused as exc:

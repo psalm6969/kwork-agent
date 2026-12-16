@@ -154,7 +154,7 @@ def test_trial_stages_resume_from_quota_guard_without_model(tmp_path, number):
 
     root = tmp_path / f"trial-{number}"
     run = SandboxRun(root, TRIALS[number], ai=True, model=AtReserve())
-    assert asyncio.run(run.run())["stage"] == "waiting_quota"
+    assert asyncio.run(run.run(wait_quota=False))["stage"] == "waiting_quota"
     evidence = trial_report(root)
     assert evidence["roles"][0]["role"] == "Project Manager"
     assert evidence["roles"][0]["state"] == "waiting_quota"
@@ -197,12 +197,12 @@ def test_override_releases_only_local_sandbox_pause(tmp_path):
             raise CodexLimitError("Достигнут внутренний резерв подписки", launched=False)
 
         async def quota(self):
-            return {"limit_reached": False}
+            return {"limit_reached": False, "quota": {"primary": {"used_percent": 0}}}
 
     async def check():
         root, case = tmp_path / "saved", TRIALS["28"]
         base = SandboxRun(root, case, ai=True, model=Model())
-        await base.run()
+        await base.run(wait_quota=False)
         resumed = SandboxRun(root, case, ai=True, model=Model(), use_full_quota=True)
         resumed.store.write("UPDATE agent_tasks SET error='Официальный лимит Codex исчерпан'")
         assert (await resumed.run(steps=0))["stage"] == "waiting_quota"
