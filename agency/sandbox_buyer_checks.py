@@ -2,6 +2,8 @@
 from collections import defaultdict
 from io import BytesIO
 import json
+from xml.etree.ElementTree import iterparse
+from zipfile import ZipFile, ZIP_STORED
 from openpyxl import load_workbook
 from .sandbox_commercial import rows, materials, project
 from .project_runtime import unpack
@@ -22,7 +24,9 @@ def expected(key, revision):
             totals[wh][2] += n*cost
             if n < 0:
                 debt.append((wh,sku,n))
-        result = {"Summary":[("warehouse","items","units","value_kop"), *((wh,*v) for wh,v in totals.items())]}
+        result = {"Summary":[("warehouse","items","units","value_kop"), *((wh,*v) for wh,v in totals.items())],
+                  "Stock":[("warehouse","sku","revision","units","price_kop"),
+                           *((*identity,*v) for identity,v in latest.items())]}
         if revision == 2:
             result["Debt"] = [("warehouse","sku","units"), *debt]
         return result
@@ -62,6 +66,18 @@ def expected(key, revision):
 def workbook_ok(key, revision, data):
     wb = load_workbook(BytesIO(data),read_only=True,data_only=False)
     try:
+        if key == "29":
+            with ZipFile(BytesIO(data)) as archive:
+                if any(entry.compress_type != ZIP_STORED for entry in archive.infolist()):
+                    return False
+                for page in wb.worksheets:
+                    # Inspect the actual worksheet XML, not openpyxl's decoded string type.
+                    with archive.open(page._worksheet_path) as source:
+                        for _, node in iterparse(source):
+                            if node.tag.rsplit("}",1)[-1] == "c":
+                                if node.get("t") in ("s", "str", "e"):
+                                    return False
+                                node.clear()
         for sheet, target in expected(key,revision).items():
             if sheet not in wb.sheetnames:
                 return False

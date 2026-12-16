@@ -2,6 +2,7 @@
 import asyncio
 import json
 from io import BytesIO
+from zipfile import ZipFile, ZIP_STORED
 
 import pytest
 from openpyxl import Workbook, load_workbook
@@ -62,24 +63,53 @@ def test_prepare_only(tmp_path,key):
     assert not r.store.query("SELECT * FROM codex_runs")
 
 
-def workbook(key,rev):
+def workbook(key,rev, mutate=None, compressed=False, non_inline=False):
     book=Workbook()
     book.remove(book.active)
     for sheet, values in expected(key,rev).items():
         page=book.create_sheet(sheet)
         for row in values:
             page.append(row)
+    if mutate:
+        mutate(book)
     buf=BytesIO()
     book.save(buf)
-    return buf.getvalue()
+    if key != "29" or compressed:
+        return buf.getvalue()
+    stored=BytesIO()
+    with ZipFile(buf) as src, ZipFile(stored,"w",compression=ZIP_STORED) as dst:
+        for name in src.namelist():
+            data=src.read(name)
+            if non_inline and name.startswith("xl/worksheets/"):
+                data=data.replace(b't="inlineStr"><is><t>warehouse</t></is>',
+                                  b't="str"><v>warehouse</v>')
+            dst.writestr(name,data)
+    return stored.getvalue()
 
 
 @pytest.mark.parametrize("key", ["29","30","31"])
 def test_buyer_workbook_versions(key):
     v1=workbook(key,1)
+    if key == "29":
+        stock = expected(key,1)["Stock"]
+        assert len(stock) == 5201
+        assert stock[1] == ("W0","SK00000",2,-4,1200)
+        assert expected(key,2)["Stock"] == stock
+        assert expected(key,2)["Summary"] == expected(key,1)["Summary"]
     assert workbook_ok(key,1,v1)
     assert not workbook_ok(key,2,v1)
     assert workbook_ok(key,2,workbook(key,2))
+
+
+@pytest.mark.parametrize("rev", [1,2])
+def test_stock_buyer_requires_complete_uncompressed_inline_workbook(rev):
+    def omit_stock(book):
+        if "Stock" in book.sheetnames:
+            book.remove(book["Stock"])
+    assert not workbook_ok("29",rev,workbook("29",rev,omit_stock))
+    assert not workbook_ok("29",rev,workbook("29",rev,compressed=True))
+    assert not workbook_ok("29",rev,workbook("29",rev,non_inline=True))
+    assert not workbook_ok("29",rev,workbook("29",rev,lambda b: setattr(b["Stock"]["D2"],"value",999999)))
 
 
 def test_revisions_and_finance_guard(tmp_path):
