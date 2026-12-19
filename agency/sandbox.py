@@ -23,6 +23,7 @@ from .platform import PlatformError, Project, ProjectPage, Submission
 from .scout import published_at
 from .sandbox_commercial import OFFERS, TERMS, IMAGE, materials, order_id as revision_id
 from .sandbox_cases import BY_ID, CASES, build_input, requirements
+from .sandbox_public import PublicCase, public_batch
 from .sandbox_trials import ATTACHMENTS, TRIALS, requirements as trial_requirements
 from .store import Store, now
 
@@ -87,6 +88,10 @@ class SandboxMarketplace:
         if not store.simulation:
             raise PlatformError("Sandbox требует отдельную тестовую SQLite")
         self.store, self.case, self.root = store, case, root
+        self.public = isinstance(case, PublicCase)
+        self.buyer_review = None
+        self.terms = ((case.budget, case.days, case.brief.splitlines()[-1], case.scope)
+                      if self.public else TERMS.get(case.id))
         self.page_size = max(1, page_size)
         self.clients = {}
         with store.connection() as db:
@@ -133,15 +138,15 @@ class SandboxMarketplace:
         brief = case.brief
         if incomplete:
             brief = "Требуется уточнение объёма. Покупатель предоставит данные позже."
-        else:
+        elif not self.public:
             data = "Стартовая публичная страница предоставлена" if case.id == "26" else "Входной файл предоставлен заказчиком"
             brief += f" Направление: {case.category}. {data}. Нужен один проверяемый итоговый файл."
         event = self.store.query("SELECT created_at FROM events WHERE label='published' ORDER BY id LIMIT 1")
-        budget, days = TERMS[case.id][:2] if case.id in TERMS else (1800, 2)
+        budget, days = self.terms[:2] if self.terms else (1800, 2)
         if case.id in TERMS:
             brief += f" Бюджет до {budget} руб., срок до {days} дн."
         return [Project(self.name, case.id, f"https://sandbox.invalid/projects/{case.id}", case.title,
-                        brief, 500, budget, f"{days} дн." if case.id in TERMS else "2 дня", event[0]["created_at"] if event else None, case.category), *self.listings]
+                        brief, None if self.public else 500, budget, f"{days} дн." if self.terms else "2 дня", event[0]["created_at"] if event else None, case.category), *self.listings]
 
     async def scout_cursor_revision(self):
         rows = await self.scan()
@@ -264,7 +269,7 @@ class SandboxMarketplace:
 
     def decide(self):
         accepted = self.case.scenario != "rejected"
-        terms = TERMS.get(self.case.id)
+        terms = self.terms
         if terms:
             offer = json.loads(self.store.query("SELECT proposal FROM sandbox_receipts WHERE project_id=?", (self.case.id,))[0]["proposal"])
             accepted = 500 <= offer["price"] <= terms[0] and 1 <= offer["days"] <= terms[1]
@@ -296,7 +301,12 @@ class SandboxMarketplace:
             raise PlatformError("Вложение не относится к этому заказу")
         if self.case.scenario != "missing_source":
             temp = path.with_name(".incoming" + path.suffix)
-            if self.case.id in OFFERS:
+            if self.public:
+                if revision != 1 or path.name not in self.case.attachments or not self.store.query(
+                        "SELECT 1 FROM sandbox_dialog WHERE event_key=?", (order_id + "/scope-confirmation",)):
+                    raise PlatformError("Вложение не передано заказчиком")
+                temp.write_bytes(self.case.attachments[path.name])
+            elif self.case.id in OFFERS:
                 if revision == 2 and path.name == "project.zip":
                     receipt = self.store.query("SELECT * FROM sandbox_deliveries WHERE case_id=? AND revision=1", (self.case.id,))[0]
                     prior = self.root / "buyer" / receipt["name"]
@@ -360,7 +370,17 @@ class SandboxMarketplace:
         publish(destination, artifact.data)
         if digest(destination) != checksum:
             raise OrderError("Виртуальный заказчик получил другой файл")
-        if self.case.id in OFFERS:
+        if self.public:
+            if not self.buyer_review:
+                raise OrderError("Нет независимой покупательской приёмки")
+            receipt = await self.buyer_review(order_id, revision, artifact)
+            if (not isinstance(receipt, dict) or receipt.get("order_id") != order_id
+                    or receipt.get("revision") != revision or receipt.get("sha256") != checksum
+                    or receipt.get("verdict") not in ("accepted", "customer_rejected")):
+                raise OrderError("Неподтверждённая квитанция независимой приёмки")
+            verdict = receipt["verdict"]
+            before_send()
+        elif self.case.id in OFFERS:
             from .sandbox_buyer_checks import accept
             try:
                 ok = await asyncio.to_thread(accept, self.case.id, revision, artifact.data,
@@ -484,15 +504,17 @@ class SandboxRun:
         self.ai = ai
         self.use_full_quota = use_full_quota and case.id in TRIALS and case.id not in OFFERS
         specialist = None
-        if case.id in OFFERS:
+        if case.id in OFFERS or self.market.public:
             from .intelligent import IntelligentOrders
             from .project_container import ContainerProject
-            from .sandbox_buyer_checks import vectors
             from .wasm import PythonGuest
             technical = case.kind == "technical_project"
             self.market.runtime = ContainerProject(IMAGE, wsl=True) if technical else None
             provider = model or Codex(ROOT / "skills", timeout=240, slot_dir=CODEX_SLOTS)
-            checks = {revision_id(case.id,r):list(vectors(case.id,r)) for r in (1,2)} if technical else {}
+            checks = {}
+            if technical and not self.market.public:
+                from .sandbox_buyer_checks import vectors
+                checks = {revision_id(case.id,r):list(vectors(case.id,r)) for r in (1,2)}
             specialist = IntelligentOrders(self.orders, provider, None, self.root / "tool-library",
                 guest=guest or (None if technical else PythonGuest(fuel=120_000_000_000)),
                 project_runtime=self.market.runtime, project_checks=checks)
@@ -505,33 +527,44 @@ class SandboxRun:
                                                                        concurrency=self.store.settings()["max_ai_concurrency"]),
                                           lambda brief, inputs, file: verify(case.id, brief, inputs, file),
                                           self.root.parent / "tool-library", guest=guest)
-        self.agency = Agency(self.store, [self.market], provider if case.id in OFFERS and ai else (Codex(ROOT / "skills") if ai and not specialist else LocalAnalyst()),
+        self.agency = Agency(self.store, [self.market], provider if (case.id in OFFERS or self.market.public) and ai else (Codex(ROOT / "skills") if ai and not specialist else LocalAnalyst()),
                              orders=self.orders, intelligent=specialist, ignore_daily_ai=self.use_full_quota,
                              stop_file=self.root / "stop.flag")
         if not _shared:
             self.store.recover()
 
     @classmethod
-    def marketplace(cls, root, keys=None, *, model=None, guest=None):
+    def marketplace(cls, root, keys=None, *, model=None, guest=None, public_dir=None, buyer_review=None):
         """One wallet, store, worker budget and lease. Each buyer owns its dialogue and revisions."""
         from .project_container import image_ready
+        catalogue, topics, batch_hash = public_batch(public_dir) if public_dir else (OFFERS, [], None)
+        if public_dir and catalogue.keys() & (TRIALS.keys() | BY_ID.keys()):
+            raise ValueError("Public and built-in IDs overlap")
         store = Store(Path(root).resolve() / "sandbox.sqlite3", simulation=True)
         store.write("CREATE TABLE IF NOT EXISTS sandbox_batch(id INTEGER PRIMARY KEY CHECK(id=1), cases TEXT NOT NULL)")
         batch = store.query("SELECT cases FROM sandbox_batch")
         saved = json.loads(batch[0]["cases"]) if batch else []
-        keys = list(keys if keys is not None else saved or OFFERS)
-        if not keys or len(set(keys)) != len(keys) or not set(keys) <= OFFERS.keys() or (batch and keys != saved):
+        keys = list(keys if keys is not None else saved or catalogue)
+        if not keys or len(set(keys)) != len(keys) or not set(keys) <= catalogue.keys() or (batch and keys != saved):
             raise ValueError("Состав покупателей должен совпадать с сохранённым запуском")
         if store.query("SELECT name FROM sqlite_master WHERE name='sandbox_session'"):
             existing = store.query("SELECT case_id,ai FROM sandbox_session")
             if any(not row["ai"] or row["case_id"] not in keys for row in existing):
                 raise ValueError("Запуск содержит другого покупателя или режим")
+        if batch and public_dir and not store.query(
+                "SELECT 1 FROM events WHERE label='public_batch' AND info=?", (batch_hash,)):
+            raise ValueError("Public catalogue changed since this run started")
         if not batch:
-            store.write("INSERT INTO sandbox_batch VALUES(1,?)", (json.dumps(keys),))
+            with store.connection(immediate=True) as db:
+                db.execute("INSERT INTO sandbox_batch VALUES(1,?)", (json.dumps(keys),))
+                if public_dir:
+                    db.execute("INSERT INTO events(label,info,created_at) VALUES('public_batch',?,?)", (batch_hash, now()))
+                    db.execute("UPDATE settings SET value=? WHERE key='scout_topics'", (json.dumps(topics),))
         store.recover()
         runs = {}
         for key in keys:
-            run = cls(root, OFFERS[key], ai=True, model=model, guest=guest, _shared=store)
+            run = cls(root, catalogue[key], ai=True, model=model, guest=guest, _shared=store)
+            run.market.buyer_review = buyer_review
             model = run.agency.codex
             guest = run.agency.intelligent.guest or guest
             runs[key] = run
@@ -544,6 +577,8 @@ class SandboxRun:
             run.agency.reuse_assessments = callable(getattr(model, "analysis_version", None))
             run.agency.market_guest = guest
         first.buyers = runs
+        if public_dir:
+            return first
         if not store.query("SELECT 1 FROM events WHERE label='proposal_first_v3'"):
             # Re-open only the old, unsubmitted, single-session analysis checkpoint.
             store.write("""UPDATE sandbox_session SET stage='published' WHERE stage='analysis_blocked'
@@ -735,7 +770,7 @@ class SandboxRun:
     def status(self):
         state = self.market.state()
         result = self.store.query("SELECT id,status FROM orders")
-        if self.case.id in OFFERS:
+        if self.case.id in OFFERS or self.market.public:
             result = [r for r in result if r["id"] == revision_id(self.case.id, state["revision"])]
         return {"mode": "SANDBOX", "run": self.root.name, "case": self.case.id,
                 "stage": state["stage"], "revision": state["revision"],
@@ -772,7 +807,7 @@ class SandboxRun:
             if not text or PRIVATE.search(text) or _CONTACT.search(text) or has_credentials(text):
                 raise OrderError("Уточнение не прошло проверку сообщения")
             # Only customer-supplied files. No test vectors, solutions or evaluator output.
-            raw = await asyncio.to_thread(materials, key)
+            raw = self.case.attachments if self.market.public else await asyncio.to_thread(materials, key)
             evidence = []
             for name, body in raw.items():
                 record = {"file":name, "bytes":len(body)}
@@ -798,9 +833,11 @@ class SandboxRun:
                 return None
             with self.store.connection(immediate=True) as db:
                 self.market.exchange_message(db, "questions", text, "outbound")
-                self.market.exchange_message(db, "scope-confirmation", TERMS[key][3] +
-                    f" Условия предложения подходят: {offer['price']} руб., срок {offer['days']} дн. "
-                    "Материалы к заказу: " + json.dumps(evidence, ensure_ascii=False))
+                scope = self.market.terms[3]
+                if not self.market.public:
+                    scope += f" Условия предложения подходят: {offer['price']} руб., срок {offer['days']} дн. "
+                self.market.exchange_message(db, "scope-confirmation", scope + "\nМатериалы к заказу: " +
+                                             json.dumps(evidence, ensure_ascii=False))
         supplement = None
         full = False
         if revision == 1 and self.store.query("SELECT 1 FROM sandbox_dialog WHERE event_key=?", (key+"/unresolved-1",)):
@@ -844,7 +881,7 @@ class SandboxRun:
             with self.store.connection(immediate=True) as db:
                 self.market.exchange_message(db, f"unresolved-{revision}{suffix}", text, "outbound")
             stage = "terms_unresolved"
-            if not supplement:
+            if not supplement and not self.market.public:
                 stage = "awaiting_sample" if revision == 1 else "revision_clarification"
             elif suffix == "/workbook":
                 stage = "awaiting_review"
@@ -871,7 +908,7 @@ class SandboxRun:
                 return True
             inbound = db.execute("""SELECT m.id,d.event_key FROM messages m LEFT JOIN sandbox_dialog d ON d.message_id=m.id
                 WHERE m.order_id=? AND m.direction='inbound' ORDER BY m.id DESC LIMIT 1""", (self.case.id,)).fetchone()
-            first = "scope-confirmation" if self.ai and self.case.id in OFFERS else "buyer-decision"
+            first = "scope-confirmation" if self.ai and (self.market.public or self.case.id in OFFERS) else "buyer-decision"
             known = {first, "sample", "workbook"} if revision == 1 else {f"buyer-delivery-{revision-1}", f"revision-details-{revision}", "qa-retry"}
             if not inbound or inbound["event_key"] not in {f"{self.case.id}/{k}" for k in known}:
                 return False
@@ -903,11 +940,17 @@ class SandboxRun:
             if recorded != [{"order_id": self.case.id, "kind": kind, "amount_kopecks": value}]:
                 raise OrderError("Финансовая запись не соответствует квитанции")
 
+    def public_spec(self):
+        from .assessment import execution_spec
+        return execution_spec(self.agency, self.case.scope, [n for n in self.case.attachments if n != "ТЗ.pdf"])
+
     async def input(self, revision):
-        if self.case.id in OFFERS:
+        if self.market.public and revision != 1:
+            raise OrderError("Нужны подтверждённые условия правки покупателя")
+        if self.market.public or self.case.id in OFFERS:
             key = self.case.id
             oid = revision_id(key, revision)
-            terms = TERMS[key]
+            terms = self.market.terms
             scope = self.case.brief + "\n" + terms[3] + ("\n" + terms[4] if revision == 2 else "")
             if revision > 1:
                 agreed = self.store.query("""SELECT body FROM sandbox_dialog d JOIN messages m ON m.id=d.message_id
@@ -919,7 +962,13 @@ class SandboxRun:
                     "SELECT 1 FROM sandbox_deliveries WHERE case_id=? AND revision=1 AND verdict='revision_requested'", (self.case.id,)):
                 raise OrderError("Уточнение второй версии ещё не получено")
             filename = {"29":"stock.xlsx","30":"transactions.csv","31":"directory.json"}.get(key,"project.zip")
-            spec = dict(kind=self.case.kind, attachments=[filename], revision=revision)
+            if self.market.public:
+                spec = self.public_spec()
+                if not spec:
+                    raise OrderError("Нет подтверждённого маршрута для исходных материалов")
+                spec["revision"] = revision
+            else:
+                spec = dict(kind=self.case.kind, attachments=[filename], revision=revision)
             saved = self.store.query("SELECT deadline FROM orders WHERE id=?", (oid,))
             if revision == 1:
                 if saved:
@@ -939,7 +988,7 @@ class SandboxRun:
                 spec_path = self.orders.confined(directory / "requirements.json", directory)
                 if task_path.read_text(encoding="utf8") != scope or json.loads(spec_path.read_text(encoding="utf8")) != spec:
                     raise OrderError("Изменилось ТЗ текущей версии")
-            for filename in spec["attachments"]:
+            for filename in (self.case.attachments if self.market.public else spec["attachments"]):
                 if not (directory / "input" / filename).exists():
                     await self.agency.receive_order_attachment(self.market, oid, filename, revision)
             return
@@ -1036,7 +1085,7 @@ class SandboxRun:
                 return
             with self.orders.role("Negotiator", self.case.id):
                 try:
-                    if self.ai and self.case.id in OFFERS:
+                    if self.ai and (self.case.id in OFFERS or self.market.public):
                         reply = await self.clarify(revision)
                         if reply is None:
                             return
@@ -1048,6 +1097,13 @@ class SandboxRun:
                     return
                 if self.agency.stopped() or self.store.settings()["halted"]:
                     return
+                if self.market.public:
+                    if not self.public_spec():
+                        self.market.change("needs_review", "Нет подтверждённого маршрута для исходных материалов")
+                        return
+                    if not self.market.buyer_review:
+                        self.market.change("needs_review", "Не подключена независимая покупательская приёмка")
+                        return
                 if not self.negotiate(revision, reply):
                     self.market.change("needs_review", "Неподтверждённое сообщение. Условия не изменены")
                     return
@@ -1058,7 +1114,7 @@ class SandboxRun:
                 if not self.store.query("SELECT 1 FROM orders WHERE id=?", (oid,)):
                     raise OrderError("Рабочая папка не имеет сохранённой записи заказа")
                 # Commercial revisions have distinct order IDs; a committed task survives restart.
-                exists = self.case.id in OFFERS and self.store.query(
+                exists = (self.market.public or self.case.id in OFFERS) and self.store.query(
                     "SELECT 1 FROM tasks WHERE kind='order' AND json_extract(payload,'$.order_id')=?", (oid,))
                 if not exists and not self.agency.enqueue_order(oid):
                     return
@@ -1159,6 +1215,7 @@ def cli():
     batch = sub.add_parser("marketplace", help="Общая выдача коммерческих проектов Sandbox")
     batch.add_argument("--id", required=True)
     batch.add_argument("--steps", type=int, default=60)
+    batch.add_argument("--public", action="store_true", help="Публичные объявления work/<id>/public.json до согласования")
     trial = sub.add_parser("trial", help="Запустить или продолжить незнакомый заказ в Sandbox")
     trial.add_argument("case", choices=TRIALS)
     trial.add_argument("--id", required=True)
@@ -1222,7 +1279,7 @@ def cli():
         return
     with run_lease(root):
         if args.command == "marketplace":
-            run = SandboxRun.marketplace(root)
+            run = SandboxRun.marketplace(root, public_dir=ROOT / "work" / name if args.public else None)
             print(json.dumps(asyncio.run(run.run_market(steps=args.steps)), ensure_ascii=False))
             return
         case = {**BY_ID, **TRIALS}[args.case]

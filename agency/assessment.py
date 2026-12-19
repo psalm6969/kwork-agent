@@ -59,7 +59,8 @@ def execution_spec(agency, brief, names):
         return {"kind": "clean_excel", "source": source}
     if not complex_sheet and source.lower().endswith(".csv") and "продаж" in text and ("свод" in text or "итог" in text):
         return {"kind": "sales_summary", "source": source}
-    if not agency.intelligent or agency.store.settings()["mode"] not in {"full_auto", "semi_auto"}:
+    mode = agency.store.settings()["mode"]
+    if not agency.intelligent or not (mode in {"full_auto", "semi_auto"} or mode == "sandbox" and agency.store.simulation):
         return None
     registry = capabilities(agency)
     wasi = registry["WASI"]["активен"]
