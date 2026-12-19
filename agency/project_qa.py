@@ -37,15 +37,17 @@ def derive(brief, files):
         plain = re.sub(r"\([^()]*\)", "", section[1])
         keys = [k.strip() for k in re.split(r",|\band\b|\bи\b", plain) if re.fullmatch(r"\s*\w+\s*", k)]
     probes = []
-    route = re.search(r"\bGET (/[a-zA-Z0-9_/-]+)", text)
+    routes = sorted(set(re.findall(r"\bGET (/[a-zA-Z0-9_/-]+)", text)))
+    flags = sorted(set(re.findall(r"(?<!\w)--[a-zA-Z][\w-]*", text)))
     cli = re.search(r"\bpython ([a-zA-Z0-9_]+\.py) URL", text)
     failure = re.search(r"\b([45]\d\d) JSON (\{[^{}]*\})", text)
-    if route and cli and cli[1] in files and failure:
+    if len(routes) == 1 and cli and cli[1] in files and failure:
         for name, cap in re.findall(r"\b([A-Za-z_]\w*)\s*<=\s*(\d{1,6})\b", text):
-            probes.append((["python", cli[1], f"{route[1]}?{name}={int(cap)+1}"], "",
+            probes.append((["python", cli[1], f"{routes[0]}?{name}={int(cap)+1}"], "",
                            dict(status=int(failure[1]), mime="application/json", body=json.loads(failure[2]))))
     entry = re.search(r"\bpython(?:3)?\s+([\w./-]+\.py)\b", text)
-    return {"protected": sorted(protected), "json_keys": keys, "endpoint": route[1] if route else None,
+    return {"protected": sorted(protected), "json_keys": keys, "endpoint": routes[0] if routes else None,
+            "routes": routes, "flags": flags,
             "boundary": probes, "entry": entry[1] if entry else None,
             "refund": bool(re.search(r"\brefunds?\b|\bвозврат\w*", text, re.I)),
             "reject_id": bool(re.search(r"\b(?:invalid|malformed|bad|неверн\w*|некорректн\w*)\s+(?:ids?\b|идентификатор\w*)",
@@ -67,8 +69,8 @@ def strict_json(text):
 
 
 def applies(contract, argv):
-    endpoint = contract["endpoint"]
-    return not endpoint or any(arg.partition("?")[0] == endpoint for arg in argv[2:])
+    routes = contract["routes"]
+    return not routes or any(arg.partition("?")[0] in routes for arg in argv[2:])
 
 
 def rejected(value):
@@ -83,7 +85,9 @@ def rejected(value):
 def check_coverage(checks, contract):
     # Only executable inputs and expected results count, never the model's criterion labels.
     missing = {key for key in ("refund", "reject_id") if contract.get(key)}
-    if contract["endpoint"] or contract["json_keys"] or contract.get("entry"):
+    missing.update(contract["routes"])
+    missing.update(contract["flags"])
+    if contract["json_keys"]:
         missing.add("interface")
     if not missing:
         raise OrderError("QA lacks a verifiable interface or behavior in the brief")
@@ -91,7 +95,10 @@ def check_coverage(checks, contract):
         if not applies(contract, argv) or contract.get("entry") and argv[1] != contract["entry"]:
             continue
         request = " ".join([*argv[2:], stdin])
-        if re.search(r"(?:^|[\s/])/?(?:health|ping)(?:[?\s]|$)", request, re.I):
+        paths = {arg.partition("?")[0] for arg in argv[2:] if arg.startswith("/")}
+        if contract["routes"] and (len(paths) != 1 or not paths.issubset(contract["routes"])):
+            continue
+        if not contract["routes"] and re.search(r"(?:^|[\s/])/?(?:health|ping)(?:[?\s]|$)", request, re.I):
             continue
         if rejected(expected):
             if re.search(r"\bid\b|_id\b|идентификатор|--id\b", request, re.I):
@@ -102,6 +109,8 @@ def check_coverage(checks, contract):
         if contract["endpoint"] and isinstance(expected, dict) and expected.get("status", 200) != 200:
             continue
         missing.discard("interface")
+        missing.difference_update(paths)
+        missing.difference_update(arg.partition("=")[0] for arg in argv[2:] if arg.startswith("--"))
         if (re.search(r"\brefunds?\b|\bвозврат\w*", request, re.I)
                 and re.search(r"refund|balance|amount|cents|возврат|сумм|баланс", json.dumps(expected, ensure_ascii=False), re.I)):
             missing.discard("refund")

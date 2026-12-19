@@ -108,7 +108,7 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
     criteria = []
     if not checks:
         guard()
-        review = await worker.dag.execute(f"{oid}/project/{version}/criteria-v1", [
+        review = await worker.dag.execute(f"{oid}/project/{version}/criteria-v2", [
             Node("criteria", "QA", acceptance, context={"brief": brief, "contract": contract})])
         checks = project_qa.compile_plan(review["criteria"], original)
         project_qa.check_coverage(checks, contract)

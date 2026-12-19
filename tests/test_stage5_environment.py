@@ -180,3 +180,20 @@ def test_qa_unanchored_brief_and_wrong_entry_fail_closed():
     for brief in ("Improve billing.", "Run python main.py. Return JSON with keys total."):
         with pytest.raises(OrderError):
             check_coverage(checks, derive(brief, LEDGER))
+
+
+def test_qa_requires_each_requested_operation():
+    from agency.project_qa import check_coverage
+    web = derive("Implement GET /items and GET /orders via python request.py URL.", WEB)
+    first = (["python", "request.py", "/items"], "", {"items": []})
+    second = (["python", "request.py", "/orders"], "", {"orders": []})
+    with pytest.raises(OrderError, match="/orders"):
+        check_coverage([first], web)
+    check_coverage([first, second], web)
+    cli = derive("Support --from and --to in python main.py.", LEDGER)
+    with pytest.raises(OrderError, match="--to"):
+        check_coverage([(["python", "main.py", "--from=3"], "", {"rows": 3})], cli)
+    check_coverage([(["python", "main.py", "--from=3", "--to", "5"], "", {"rows": 3})], cli)
+    with pytest.raises(OrderError):
+        check_coverage([(["python", "main.py"], "", {"ok": True})],
+                       derive("Change invoicing in python main.py.", LEDGER))
