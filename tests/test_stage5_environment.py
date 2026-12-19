@@ -151,3 +151,32 @@ def test_offline_context_only_pinned_packages(tmp_path, monkeypatch):
     path.write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="digest mismatch"):
         context(tmp_path)
+
+
+def test_qa_billing_requires_observable_refund_and_rejection():
+    from agency.project_qa import check_coverage
+    contract = derive("Implement billing. Handle refunds and reject invalid IDs.", LEDGER)
+    cases = [dict(criterion="refund and reject invalid IDs", entry="main.py", arguments=["health", str(n)],
+                  stdin="", expected_json='{"ok":true}') for n in range(3)]
+    checks = compile_plan(dict(cases=cases, uncertainties=[]), LEDGER)
+    with pytest.raises(OrderError, match="refund, reject_id"):
+        check_coverage(checks, contract)
+    checks[0] = (["python", "main.py", "refund", "--id", "123"], "", {"balance": 42})
+    with pytest.raises(OrderError, match="reject_id"):
+        check_coverage(checks, contract)
+    checks[1] = (["python", "main.py"], '{"id":"bad"}', {"ok": True})
+    with pytest.raises(OrderError, match="reject_id"):
+        check_coverage(checks, contract)
+    checks[1] = (["python", "main.py"], '{"id":"bad"}', {"error": "invalid id"})
+    check_coverage(checks, contract)
+    checks[0] = (["python", "main.py", "refund"], "", {"ok": True})
+    with pytest.raises(OrderError, match="refund"):
+        check_coverage(checks, contract)
+
+
+def test_qa_unanchored_brief_and_wrong_entry_fail_closed():
+    from agency.project_qa import check_coverage
+    checks = [(["python", "health.py"], "", {"total": 12})]
+    for brief in ("Improve billing.", "Run python main.py. Return JSON with keys total."):
+        with pytest.raises(OrderError):
+            check_coverage(checks, derive(brief, LEDGER))
