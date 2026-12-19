@@ -17,6 +17,7 @@ def capabilities(agency):
     return {
         "подтверждено": ["CSV, JSON, проверка таблиц Excel средствами Python",
                          "многофайловые Python-проекты, тесты и правки в изоляции"],
+        "поиск": "HTTPS по разрешённому каталогу, таблицы и JSON-LD" if getattr(agency,"research_seeds",()) else "Каталог поиска не подключён",
         "технический маршрут": "ZIP до 80 текстовых файлов, 120000 байт, Python CLI с JSON-ответом. "
                                "Только локальные проверки. Не обещать Node-проекты, сеть или установку пакетов.",
         "WASI": {"активен": wasi, "Python": RELEASE, "вход/выход байт": [MAX_INPUT, MAX_OUTPUT],
@@ -67,6 +68,12 @@ def execution_spec(agency, brief, names):
         except GuestError:
             return None
         return {"kind":"technical_project","web":True,"attachments":names}
+    if (not names and getattr(agency,"research_seeds",()) and not unsupported_stack(brief)
+            and capabilities(agency)["WASI"]["активен"] and agency.intelligent
+            and agency.store.settings()["mode"] in {"sandbox","semi_auto","full_auto"}
+            and re.search(r"excel|xlsx|таблиц",brief,re.I)):
+        return dict(kind="intelligent",attachments=[],deliverable="xlsx",discover_sources=True,
+                    seeds=list(agency.research_seeds),source_batch=128)
     if not names or not all(map(allowed_file, names)) or len(set(n.casefold() for n in names)) != len(names):
         return None
     text = brief.casefold()

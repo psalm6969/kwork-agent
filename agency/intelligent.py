@@ -55,6 +55,9 @@ def create_workbook(result, path):
     if not isinstance(sheets, dict) or not 1 <= len(sheets) <= 8:
         raise GuestError("Нужен объект sheets с 1–8 листами")
     remaining = 100000
+    from datetime import date
+    from openpyxl.styles import Font
+    from openpyxl.utils import get_column_letter
     workbook = Workbook()
     try:
         workbook.remove(workbook.active)
@@ -74,8 +77,9 @@ def create_workbook(result, path):
                 remaining -= len(row)
                 if remaining < 0:
                     raise GuestError("Превышен бюджет ячеек")
+                row = [date.fromisoformat(c["date"]) if isinstance(c,dict) and set(c)=={"date"} else c for c in row]
                 for col in row:
-                    if (col is not None and type(col) not in (str, int, float, bool)
+                    if (col is not None and type(col) not in (str, int, float, bool, date)
                             or isinstance(col, str) and (len(col) > 4000 or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", col))
                             or type(col) is float and not math.isfinite(col)
                             or type(col) is int and abs(col) > 10 ** 15):
@@ -84,6 +88,12 @@ def create_workbook(result, path):
                 for index, value in enumerate(row, 1):
                     if isinstance(value, str):
                         sheet.cell(number, index).data_type = "s"
+                    elif isinstance(value,date):
+                        sheet.cell(number,index).number_format = "yyyy-mm-dd"
+            sheet.auto_filter.ref = sheet.dimensions
+            for index,cell in enumerate(sheet[1],1):
+                cell.font = Font(bold=True)
+                sheet.column_dimensions[get_column_letter(index)].width = min(52,max(14,len(str(cell.value))+4))
         workbook.save(path)
     finally:
         workbook.close()
@@ -231,7 +241,7 @@ class IntelligentOrders:
     async def independent_workbook(self, directory, source, brief, criteria, commitments):
         from .quality import workbook_values
         data = await drain_thread(workbook_values, source)
-        raw = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",",":")).encode()
+        raw = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",",":"), default=str).encode()
         reference = Material("source.json", raw)
         sample = {name: {"rows":len(rows)-1, "sample":table_context(rows[:4])} for name, rows in data.items()}
         plan = await self.ask("execution",
@@ -328,7 +338,11 @@ class IntelligentOrders:
         plan = intake_result["plan"]
         write_json(directory / "plan.json", plan)
         research = None
-        if discovery := intake_result.get("discover"):
+        batch = spec.get("source_batch")
+        discovery = intake_result.get("discover")
+        if batch and (not seeds or format_!="xlsx"):
+            raise ResearchError("Пакетный реестр требует подтверждённых источников и XLSX")
+        if discovery and not batch:
             seeds = [url for url in discovery["sources"][:2] if urlsplit(url).scheme == "https"
                      and urlsplit(url).hostname in domains and urlsplit(url).hostname not in {"kwork.ru", "www.kwork.ru"}] or seeds
         if discover and not seeds:
@@ -343,7 +357,14 @@ class IntelligentOrders:
 
             async def collect_sources():
                 crawler = self.research(scope)
-                if discover:
+                if batch:
+                    def stopped():
+                        cfg = self.store.settings()
+                        return (cfg["paused"] or cfg["halted"] or overdue(spec)
+                                or (self.store.path.parent/"stop.flag").exists())
+                    manifest = await drain_thread(lambda: crawler.batch(seeds,selectors,research_folder,
+                                                  limit=batch,stopped=stopped))
+                elif discover:
                     manifest = await drain_thread(lambda: crawler.collect(seeds, selectors, research_folder, require_follow=False))
                 else:
                     manifest = await drain_thread(crawler.collect, seeds, selectors, research_folder)
@@ -409,7 +430,11 @@ class IntelligentOrders:
         if research:
             pages = [{**page, "rows": table_context(page["rows"])} for page in pages]
             preview[research.name] = [{"url": page["url"], "title": page["title"], "sample_rows": page["rows"][:3]}
-                                      for page in pages]
+                                      for page in pages[:12]]
+            if batch:
+                summary = json.loads(research.data)
+                preview["source_limits"] = dict(incomplete=summary["incomplete"], failures=len(summary["failures"]),
+                                                records=len(summary["records"]))
             if spec.get("compare_sources"):
                 source_context = [{k: p.get(k) for k in ("url", "retrieved_at", "source_dates", "title", "rows", "sha256")} for p in pages]
                 source_check = await self.dag.execute(f"{order_id}/sources/{build_fingerprint}", [
@@ -423,6 +448,11 @@ class IntelligentOrders:
                  "System Analyst": "Свяжи требования, сущности, интерфейсы и сценарии с исходным ТЗ. "}.get(author, "")
         result_contract = ('Напечатай ровно один JSON: {"sheets":{"Имя":[[заголовки],[данные]]}}. ' if format_ == "xlsx"
                            else 'Напечатай ровно один JSON: {"document":"Содержимое Markdown"}. ')
+        if batch:
+            result_contract += ('В research.json records: values — исходные поля строки, sources — ссылки, '
+                'distinct_hosts — число разных хостов. Удали повторы. Каждая строка каждого листа должна содержать '
+                'минимум два точных поля одной записи и URL подтверждения. Дату можно задать как {"date":"YYYY-MM-DD"}. '
+                'Не выдумывай значения и не включай заголовки источника как данные. ')
         for turn in range(1, 3):
             cache = self.library.get(contract) if turn == 1 and self.cross_order_tools else None
             payload = {"brief": brief, "developer_task": plan["developer"], "data_task": plan["data"],
@@ -517,6 +547,11 @@ class IntelligentOrders:
 
                 async def inspect():
                     issues, artifact_preview = await drain_thread(inspect_artifact, checked, contract_checks)
+                    if batch:
+                        from .research import verify_sources
+                        from .quality import workbook_values
+                        issues.extend(verify_sources(await drain_thread(workbook_values,checked),
+                                                     json.loads(research.data)["pages"]))
                     if self.verify:
                         issues.extend(await drain_thread(self.verify, brief, tuple(files), checked))
                     if semantic_qa and not issues:

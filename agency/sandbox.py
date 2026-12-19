@@ -574,6 +574,7 @@ class SandboxRun:
         for run in runs.values():
             run.market.clients = clients
             run.agency.container_ready = ready
+            run.agency.research_seeds = getattr(run.case,'sources',())
             run.agency.reuse_assessments = callable(getattr(model, "analysis_version", None))
             run.agency.market_guest = guest
         first.buyers = runs

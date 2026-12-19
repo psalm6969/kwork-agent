@@ -16,6 +16,7 @@ class PublicCase(Case):
     days: int
     scope: str
     attachments: dict[str, bytes]
+    sources: tuple = ()
 
 
 def public_batch(directory):
@@ -50,8 +51,11 @@ def public_batch(directory):
                 files[leaf] = archive.read(name)
         if "ТЗ.pdf" not in files or not meta["scope"].strip() or meta["budget"] <= 0 or meta["days"] <= 0:
             raise ValueError("Incomplete public terms")
+        sources = meta.get("sources",[])
+        if not isinstance(sources,list) or len(sources)>16 or any(not isinstance(u,str) for u in sources):
+            raise ValueError("Invalid approved source catalogue")
         cases[key] = PublicCase(key, meta["category"], title.strip(), meta["kind"], brief.strip(),
-                                budget=meta["budget"], days=meta["days"], scope=meta["scope"], attachments=files)
+                                budget=meta["budget"], days=meta["days"], scope=meta["scope"], attachments=files, sources=tuple(sources))
     if not cases:
         raise ValueError("Empty public catalogue")
     return cases, data.get("scout_topics", []), sha256(manifest).hexdigest()
