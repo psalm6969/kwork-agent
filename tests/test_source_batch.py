@@ -52,3 +52,46 @@ def test_network_limits(monkeypatch):
     for url in ["https://a.test/","https://user@a.test/","https://kwork.ru/","http://a.test/"]:
         with pytest.raises(ResearchError):
             client._request(url)
+
+
+def test_batch_to_wasi(tmp_path,monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from agency.agent_routes import DISCOVERY
+    from agency.assessment import execution_spec
+    from agency.codex import CodexResult
+    from agency.intelligent import IntelligentOrders,PLAN
+    from agency.orders import OrderExecutor
+    from agency.store import Store
+    from agency.wasm import PythonGuest,RUNTIME
+    if not (RUNTIME/"dist/python.wasm").is_file():
+        pytest.skip("WASI not installed")
+    url="https://catalog.test/"
+    def response(self,link):
+        if link.endswith("robots.txt"):
+            return 404,"",b""
+        rows="".join(f"<tr><td>sensor-{i}</td><td>{i+1}</td></tr>" for i in range(80))
+        return 200,"text/html",("<table>"+rows+"</table>").encode()
+    monkeypatch.setattr(PublicResearch,"_request",response)
+    class Protocol:
+        async def run(self,route,prompt,schema):
+            if schema==DISCOVERY:
+                data=dict(sources=[url],keywords=["sensor"])
+            elif schema==PLAN:
+                data=dict(objective="catalog",developer="register",data="rows",qa="sources",research_keywords=["sensor"])
+            else:
+                data=dict(name="test",description="offline",code="""import json
+rows=[["item","qty","url"]]
+for item in json.load(open('/data/research.json'))['records']:
+    rows.append(item['values']+item['sources'])
+print(json.dumps(dict(sheets=dict(Stock=rows))))""")
+            return CodexResult(data,"fixture","low",0,{})
+    db=Store(tmp_path/"test.db",simulation=True)
+    db.update(mode="sandbox")
+    orders=OrderExecutor(tmp_path/"orders",db)
+    worker=IntelligentOrders(orders,Protocol(),lambda *args:[],tmp_path/"tools",guest=PythonGuest())
+    spec=execution_spec(SimpleNamespace(store=db,intelligent=worker,research_seeds=[url]),"XLSX sensors",[])
+    orders.create("catalog","XLSX sensors",spec)
+    result=asyncio.run(worker.run("catalog"))
+    assert result.status=="qa_passed",result
+    assert len(workbook_values(orders.verified_delivery("catalog"))["Stock"])==81

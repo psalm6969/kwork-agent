@@ -346,6 +346,10 @@ class IntelligentOrders:
         discovery = intake_result.get("discover")
         if batch and (not seeds or format_!="xlsx"):
             raise ResearchError("Пакетный реестр требует подтверждённых источников и XLSX")
+        if discovery and batch:
+            # Only prioritize approved URLs. Never send a model-selected path directly.
+            preferred = set(discovery["sources"])
+            seeds = sorted(seeds,key=lambda u:u not in preferred)
         if discovery and not batch:
             seeds = [url for url in discovery["sources"][:2] if urlsplit(url).scheme == "https"
                      and urlsplit(url).hostname in domains and urlsplit(url).hostname not in {"kwork.ru", "www.kwork.ru"}] or seeds

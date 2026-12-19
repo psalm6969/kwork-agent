@@ -154,6 +154,8 @@ class PublicResearch:
     def _request(self, url):
         parsed = self._validate(url)
         host = parsed.hostname
+        if getattr(self,"stopped",lambda:False)():
+            raise ResearchError("Research paused")
         rules = self.robots.get(host)
         delay = max(1, rules.crawl_delay(USER_AGENT) or 0) if rules else 1
         if rules and (rate := rules.request_rate(USER_AGENT)):
@@ -164,6 +166,8 @@ class PublicResearch:
             start = max(time.monotonic(),_schedule.get(host,0)+delay)
             _schedule[host] = start
         time.sleep(max(0,start-time.monotonic()))
+        if getattr(self,"stopped",lambda:False)():
+            raise ResearchError("Research paused")
         try:
             addresses = socket.getaddrinfo(parsed.hostname, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
             candidates = sorted({result[4][0] for result in addresses})
@@ -261,6 +265,7 @@ class PublicResearch:
 
     def batch(self, seeds, selectors, directory, *, limit=40, stopped=lambda: False):
         """Replay pinned snapshots, then expand relevant links from approved entry points."""
+        self.stopped = stopped
         from urllib.parse import urldefrag
         if not 1 <= len(seeds) <= 16 or not 1 <= limit <= 256:
             raise ResearchError("Invalid crawl bounds")
@@ -303,6 +308,8 @@ class PublicResearch:
                 try:
                     page, checksum, raw = self.fetch(url)
                 except ResearchError as exc:
+                    if stopped():
+                        raise
                     failures.append(dict(url=url,reason=str(exc)))
                     if re.search(r"HTTP (401|403|429)|правила источника",str(exc)):
                         blocked.add(host)
@@ -332,6 +339,8 @@ class PublicResearch:
                 score = sum(w in haystack for w in words)
                 if score or re.fullmatch(r"(?i)next|далее|следующая|[0-9]+|[›»→]",label):
                     queue[link]=max(queue.get(link,0),score+1)
+        if stopped():
+            raise ResearchError("Research paused")
         if not pages:
             raise ResearchError("No permitted sources responded")
         for fact in facts.values():
