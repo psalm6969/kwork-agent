@@ -167,11 +167,15 @@ class Exchange:
                      and re.fullmatch(r"[0-9a-f]{64}", checksum or "")
                      and state in {"uploaded", "submitted", "rejected"})
 
-    def _check_revision(self, page, ref, expected):
+    def _check_revision(self, page, ref, expected, *, after_submit=False):
+        observed = reference(page.url, ref.title, "order")
+        if not observed or observed.key != ref.key:
+            raise PlatformError("Изменился адрес заказа во время передачи")
         brief = self._one(page.locator("[data-order-brief],.track-order__description,.order-description")).inner_text()
         evidence = self._order_evidence(page, ref)
         state, tag = evidence[0], evidence[4]
-        if state not in {"active", "changes_requested"} or order_revision(brief, self._attachments(page), tag) != expected:
+        allowed = {"active", "changes_requested", "submitted"} if after_submit else {"active", "changes_requested"}
+        if state not in allowed or order_revision(brief, self._attachments(page), tag) != expected:
             raise PlatformError("ТЗ, вложения или состояние заказа изменились перед операцией Kwork")
 
     def _detail_exchange(self, ref, kind):
@@ -320,15 +324,20 @@ class Exchange:
                 if checksum is None:
                     with artifact.open("rb") as stream:
                         checksum = file_digest(stream, "sha256").hexdigest()
-                matches = [entry for entry in self._transfers(page, ref) if entry.key not in baseline
-                           and entry.name == artifact.name and entry.sha256 == checksum]
-                if len(matches) == 1 and matches[0].state == "rejected":
-                    return Submission("rejected", "Kwork подтвердил отказ для этого файла")
+                self._check_revision(page, ref, expected_revision, after_submit=True)
+                fresh = [entry for entry in self._transfers(page, ref) if entry.key not in baseline]
+                if fresh:
+                    if len(fresh) != 1 or fresh[0].name != artifact.name or fresh[0].sha256 != checksum:
+                        return Submission("unknown", "Квитанция неоднозначна или получена для другого файла")
+                    transfer = fresh[0]
+                    if transfer.state == "rejected":
+                        return Submission("rejected", "Kwork подтвердил отказ для этого файла", transfer=transfer)
+                    if transfer.state != "submitted":
+                        return Submission("unknown", "Подтверждена только загрузка файла")
+                    return Submission("confirmed", "Файл подтверждён квитанцией сдачи", transfer=transfer)
                 scope = page.locator(f'[data-order-id="{ref.key}"][data-order-state]').filter(visible=True)
-                if len(matches) > 1 or (not any(entry.state == "submitted" for entry in matches)
-                                       and (scope.count() != 1 or scope.get_by_text(
-                                           re.compile(r"^Заказ отправлен на проверку$", re.I)
-                                       ).filter(visible=True).count() != 1)):
+                if scope.count() != 1 or scope.get_by_text(
+                        re.compile(r"^Заказ отправлен на проверку$", re.I)).filter(visible=True).count() != 1:
                     return Submission("unknown", "Статус сдачи не связан однозначно с заказом")
             return Submission("confirmed", "Kwork показал статус отправки на проверку")
 

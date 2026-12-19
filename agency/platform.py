@@ -45,6 +45,7 @@ class Submission:
     state: str
     detail: str
     observed_connects: tuple[int, int | None] | None = None
+    transfer: "MarketplaceTransfer | None" = None
 
 
 @dataclass(frozen=True)

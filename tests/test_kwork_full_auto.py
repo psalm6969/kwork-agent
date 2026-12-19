@@ -169,3 +169,62 @@ def test_production_scheduler_parallel_orders(tmp_path, monkeypatch):
     assert store.query("SELECT state,attempts FROM tasks ORDER BY id") == [{"state": "done", "attempts": 1}] * 2
     for oid in ("first", "second"):
         assert oid in orders.verified_delivery(oid).read_text(encoding="utf-8-sig")
+
+
+def test_delivery_acceptance_requires_unique_evidence_and_recovery(tmp_path, monkeypatch):
+    import pytest
+    from agency.kwork import Kwork
+    from agency.platform import MarketplaceTransfer
+    from agency.orders import digest
+
+    async def check():
+        store = Store(tmp_path / "db")
+        store.update(mode="semi_auto", mvp_verified=True)
+        adapter = Kwork(tmp_path, permit=lambda _: True)
+        orders = OrderExecutor(tmp_path / "orders", store)
+        agency = Agency(store, [adapter], orders=orders, stop_file=tmp_path / "stop")
+        bridge = MarketOrders(agency)
+        ref = MarketplaceRef("52", "/track?id=52", "order")
+        bridge.register_reference("kwork", "order", ref)
+        attempts = []
+
+        async def read(target):
+            return MarketplaceDetails(target, "CSV", attachments=(MarketplaceAttachment("in", "a.csv"),),
+                                      observed_state="active", revision="r1")
+
+        async def deliver(target, file, before, *, expected_revision, expected_sha256):
+            assert digest(file) == expected_sha256
+            before({"phase": "upload_attempt", "receipts": ["old"]})
+            before({"phase": "submit_attempt"})
+            attempts.append(MarketplaceTransfer("fresh", file.name, expected_sha256, "submitted"))
+            return Submission("confirmed", "Only a page label")
+
+        monkeypatch.setattr(adapter, "read_order", read)
+        monkeypatch.setattr(adapter, "deliver_order_file", deliver)
+        await bridge.refresh_details("kwork", "order", "52")
+        oid = await bridge.import_order("kwork", "52", {"kind": "sales_summary", "source": "a.csv"})
+        (orders.workspace(oid) / "input/a.csv").write_text("category,amount\nA,4\n", encoding="utf8")
+        assert orders.run(oid).status == "qa_passed"
+        action = bridge.stage_delivery("kwork", "52")
+        assert bridge.actions.decide(action, True, 7)
+        assert (await bridge.execute_approved(action, acceptance=True)).state == "unknown"
+        assert not agency.can_release("kwork", "deliver_order_file")
+        store.recover()
+        with pytest.raises(PermissionError):
+            await bridge.execute_approved(action, acceptance=True)
+        from dataclasses import replace
+        base = replace(await read(ref), transfers=tuple(attempts))
+        for wrong in (replace(base, ref=MarketplaceRef("53", "/track?id=53", "wrong")),
+                      replace(base, revision="r2"), replace(base, transfers=tuple(attempts * 2)),
+                      replace(base, transfers=(replace(attempts[0], key="old"),))):
+            assert not await bridge.reconcile_action(action, details=wrong)
+        assert await bridge.reconcile_action(action, details=base)
+        assert not await bridge.reconcile_action(action, details=base)
+        assert store.query("SELECT status FROM orders WHERE id=?", (oid,))[0]["status"] == "delivered"
+        payload = dict(bridge.actions.get(action)["payload"], qa_sha256="new")
+        duplicate = bridge.actions.request("kwork", "delivery", "52", payload)
+        assert bridge.actions.decide(duplicate, True, 7)
+        with pytest.raises(PermissionError):
+            bridge.actions.begin(duplicate, lambda: True)
+        assert len(attempts) == 1
+    asyncio.run(check())

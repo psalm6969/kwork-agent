@@ -87,7 +87,9 @@ class Actions:
                 raise PermissionError("Операция остановлена или не прошла живую приёмку")
             conflicting = db.execute("""SELECT 1 FROM external_actions a JOIN external_actions b
                 ON a.platform=b.platform AND a.kind=b.kind AND a.target=b.target
-                WHERE a.id=? AND b.id<>a.id AND b.state IN ('executing','unknown')""", (identity,)).fetchone()
+                WHERE a.id=? AND b.id<>a.id AND (b.state IN ('executing','unknown') OR
+                    (a.kind='delivery' AND b.state='confirmed'
+                     AND json_extract(a.payload,'$.revision')=json_extract(b.payload,'$.revision')))""", (identity,)).fetchone()
             if conflicting:
                 raise PermissionError("Сначала требуется сверить предыдущее действие")
             stamp = now()
@@ -105,11 +107,20 @@ class Actions:
     def finish(self, identity, state, detail):
         if state not in {"confirmed", "unknown", "rejected"}:
             raise ValueError("Некорректный итог внешней операции")
-        self.store.write("UPDATE external_actions SET state=?,detail=?,changed_at=? WHERE id=? AND state='executing'",
-                         (state, detail[:250], now(), identity))
+        self._complete(identity, "executing", state, detail)
+
+    def _complete(self, identity, previous, state, detail):
+        with self.store.connection(immediate=True) as db:
+            action = db.execute("""UPDATE external_actions SET state=?,detail=?,changed_at=?
+                WHERE id=? AND state=? RETURNING kind,payload""",
+                (state, detail[:250], now(), identity, previous)).fetchone()
+            if action and action["kind"] == "delivery" and state == "confirmed":
+                db.execute("""UPDATE orders SET status='delivered',updated_at=? WHERE id=?
+                    AND status IN ('qa_passed','ready_manual_delivery')""",
+                    (now(), json.loads(action["payload"]).get("order_id")))
+            return bool(action)
 
     def reconcile(self, identity, detail, *, state="confirmed"):
         if state not in {"confirmed", "rejected"}:
             raise ValueError("Требуется подтверждённый результат сверки")
-        return self.store.write("UPDATE external_actions SET state=?,detail=?,changed_at=? WHERE id=? AND state='unknown'",
-                                (state, detail[:250], now(), identity)) == 1
+        return self._complete(identity, "unknown", state, detail)

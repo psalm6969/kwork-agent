@@ -7,7 +7,7 @@ import json
 from .approvals import Actions
 from .assessment import execution_spec
 from .orders import OrderError, digest
-from .platform import MarketplaceAttachment, MarketplaceRef, PlatformError, drain_thread, order_revision
+from .platform import MarketplaceAttachment, MarketplaceRef, PlatformError, Submission, drain_thread, order_revision
 from .store import now
 from .resilience import StageRetries
 
@@ -253,7 +253,9 @@ class MarketOrders:
     def _allows_automatic_delivery(self, platform):
         adapter = self.agency.platforms.get(platform)
         # Fixtures and other existing transports are outside the Kwork browser contract.
-        return not getattr(adapter, "requires_release", False) or getattr(adapter, "delivery_revision_atomic", False)
+        return not getattr(adapter, "requires_release", False) or all(
+            getattr(adapter, flag, False) is True for flag in
+            ("delivery_revision_atomic", "supports_transfer_evidence", "supports_delivery_snapshot"))
 
     async def _automatic_action(self, identity):
         action = self.actions.get(identity)
@@ -467,9 +469,16 @@ class MarketOrders:
             if not isinstance(adapter, Kwork):
                 raise PermissionError("Техническая приёмка доступна только через рабочий браузерный адаптер")
 
+        strict_delivery = kind == "delivery" and (acceptance or (
+            getattr(adapter, "requires_release", False) and self.store.settings()["mode"] == "full_auto"))
+
         def guard():
             settings = self.store.settings()
-            if kind == "delivery" and settings["mode"] == "full_auto" and not self._allows_automatic_delivery(platform):
+            if kind == "delivery" and settings["mode"] == "full_auto" and (
+                    not self._allows_automatic_delivery(platform) or acceptance
+                    or getattr(adapter, "requires_release", False) and not strict_delivery):
+                return False
+            if kind == "delivery" and not acceptance and not self.agency.can_release(platform, "upload_order_file") and getattr(adapter, "requires_release", False):
                 return False
             full = settings["mode"] == "full_auto" and self.store.query(
                 "SELECT 1 FROM action_mandates WHERE id=? AND source='owner_full_auto'", (identity,))
@@ -563,12 +572,20 @@ class MarketOrders:
                     if getattr(adapter, "supports_delivery_snapshot", False):
                         options["expected_sha256"] = payload["sha256"]
                     result = await adapter.deliver_order_file(ref, file, before, **options)
+                    if strict_delivery and result.state in {"confirmed", "rejected"}:
+                        transfer = result.transfer
+                        evidence = self.store.query("SELECT baseline FROM action_attempt_evidence WHERE id=?", (identity,))
+                        baseline = json.loads(evidence[0]["baseline"]).get("receipts") if evidence else None
+                        expected = "submitted" if result.state == "confirmed" else "rejected"
+                        if (not transfer or not isinstance(baseline, list) or transfer.key in baseline
+                                or transfer.name != file.name or transfer.sha256 != payload["sha256"]
+                                or transfer.state != expected):
+                            result = Submission("unknown", "Нет новой однозначной квитанции результата")
+                        else:
+                            self.actions.phase(identity, "submission_receipt", asdict(transfer))
                 if not started:
                     raise PlatformError("Адаптер не подтвердил начало согласованной операции")
                 state, detail = (result.state if result.state in {"confirmed", "rejected"} else "unknown"), result.detail
-                if kind == "delivery" and state == "confirmed":
-                    self.store.write("UPDATE orders SET status='delivered',updated_at=? WHERE id=?",
-                                     (now(), payload["order_id"]))
                 if state == "confirmed" and acceptance:
                     from .release import record_kwork_acceptance
 
@@ -615,21 +632,21 @@ class MarketOrders:
             return len(matches) == 1 and self.actions.reconcile(identity, "Исходящее сообщение подтверждено по истории")
         if not isinstance(before, dict) or "receipts" not in before or not payload.get("revision"):
             return False
-        if order_revision(details.brief, details.attachments, details.revision) != payload["revision"]:
+        if (details.ref.key != action["target"] or details.ref.path != payload["path"]
+                or row["local_order"] != payload["order_id"] or self.bound_revision(row) != payload["revision"]
+                or not isinstance(before["receipts"], list)
+                or order_revision(details.brief, details.attachments, details.revision) != payload["revision"]):
             return False
-        matches = [entry for entry in details.transfers if entry.key not in before["receipts"]
-                   and entry.name == payload["name"] and entry.sha256 == payload["sha256"]]
-        terminal = [entry for entry in matches if entry.state in {"submitted", "rejected"}]
-        if len(terminal) == 1:
-            receipt = terminal[0]
+        matches = [entry for entry in details.transfers if entry.key not in before["receipts"]]
+        if len(matches) != 1 or matches[0].name != payload["name"] or matches[0].sha256 != payload["sha256"]:
+            return False
+        receipt = matches[0]
+        if receipt.state in {"submitted", "rejected"}:
             self.actions.phase(identity, "reconciliation_receipt", asdict(receipt), state="unknown")
             state = "confirmed" if receipt.state == "submitted" else "rejected"
             changed = self.actions.reconcile(identity, "Результат передачи подтверждён по квитанции файла", state=state)
-            if changed and state == "confirmed":
-                self.store.write("UPDATE orders SET status='delivered',updated_at=? WHERE id=? AND status NOT IN ('accepted','closed','cancelled')",
-                                 (now(), payload["order_id"]))
             return changed and state == "confirmed"
-        if not terminal and len(matches) == 1 and matches[0].state == "uploaded":
+        if receipt.state == "uploaded":
             self.actions.phase(identity, "upload_confirmed", asdict(matches[0]), state="unknown")
         return False
 
