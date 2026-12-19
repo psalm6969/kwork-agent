@@ -186,3 +186,57 @@ def test_explicit_customer_cli_oracles():
     with pytest.raises(OrderError, match="contradicts"):
         check_coverage([(["python", "main.py", "--from", "4", "--to", "6"], "", {"sum": 6})],
                        derive(RANGE_BRIEF, files))
+
+
+def test_rootless_production_route(tmp_path):
+    import json
+    import os
+    from agency.assessment import execution_spec
+    from agency.engine import Agency
+    from agency.project_container import IMAGE, image_ready
+
+    if os.environ.get("AGENCY_TEST_ROOTLESS") != "1":
+        pytest.skip("Requires the pinned local rootless Docker image")
+    assert image_ready()
+    store = Store(tmp_path / "test.db")
+    store.update(mode="full_auto", mvp_verified=True)
+    orders = OrderExecutor(tmp_path / "orders", store)
+    runtime = ContainerProject(IMAGE, wsl=True)
+    model = RangeFixture(False, [(1, 6), (4, 15), (8, 27)])
+    flow = IntelligentOrders(orders, model, None, tmp_path / "library", full_auto=True, project_runtime=runtime)
+    agency = Agency(store, [], orders=orders, intelligent=flow, external_writes=False,
+                    stop_file=tmp_path / "stop.flag")
+    agency.container_ready = True
+    brief = RANGE_BRIEF + " 8 to 10 gives 27."
+    spec = execution_spec(agency, brief, ["source.zip"])
+    assert spec["kind"] == "technical_project"
+    home = orders.create("docker-range", brief, spec)
+    (home / "input/source.zip").write_bytes(pack({"main.py": "print(0)"}))
+    assert agency.enqueue_order("docker-range")
+    assert asyncio.run(agency.process_batch())
+    assert store.query("SELECT state,attempts FROM tasks") == [{"state": "done", "attempts": 1}]
+    report = json.loads((home / "qa/result.json").read_bytes())
+    assert report["tests"][0]["exit"] == 0 and report["qa"]["checks"] == [True] * 3
+    artifact = orders.verified_delivery("docker-range")
+    assert artifact.checksum == report["qa"]["artifact"]
+    print("production Docker", IMAGE, "checks", report["qa"]["checks"], artifact.name, artifact.checksum)
+
+
+def test_rootless_wait_retries_only_read_and_rejects_root(monkeypatch):
+    from agency import project_container as docker
+    monkeypatch.setenv("SystemRoot", "C:/Windows")
+    replies = iter([SimpleNamespace(returncode=1), SimpleNamespace(returncode=0, stdout=b'["name=rootless"]'),
+                    SimpleNamespace(returncode=0, stdout=b'["name=seccomp"]')])
+    calls = []
+
+    def probe(command, **kwargs):
+        assert command == docker.wsl_cli() + ["info", "--format", "{{json .SecurityOptions}}"]
+        calls.append(command)
+        return next(replies)
+
+    monkeypatch.setattr(docker.subprocess, "run", probe)
+    monkeypatch.setattr(docker, "sleep", lambda seconds: None)
+    assert docker.ready_wsl_cli() == docker.wsl_cli()
+    assert len(calls) == 2
+    with pytest.raises(GuestError, match="rootless"):
+        docker.ready_wsl_cli()
