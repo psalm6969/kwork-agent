@@ -22,6 +22,7 @@ def capabilities(agency):
         "WASI": {"активен": wasi, "Python": RELEASE, "вход/выход байт": [MAX_INPUT, MAX_OUTPUT],
                  "ограничения": "стандартная библиотека, без сети и pip"},
         "Docker": {"проверенный образ доступен": getattr(agency, "container_ready", False),
+                   "web": "HTML/CSS/JS, локальный WSGI, Chromium QA. Без деплоя и внешней сети.",
                    "проверено на стенде": "Python 3.13, Node.js 22, npm build/test, офлайн idna 3.21 и semver 7.8.6",
                    "ограничения": "без сети, произвольные зависимости и заказ на Node целиком не подтверждены"},
         "не подтверждено": "pandas/openpyxl в госте, внешние сервисы, доступы клиента и произвольный npm/pip",
@@ -32,12 +33,17 @@ def unsupported_stack(text):
     return re.search(r"\b(?:vba|xlsm|dax|pandas|openpyxl|selenium|playwright|node\.?js|npm|django|flask)\b|макрос", text, re.I)
 
 
+WEB = re.compile(r"лендинг|ленд[иі]нг|landing page|html|веб[- ]?страниц|одностранич|сайт с нуля",re.I)
+
+
 def supports_offer(agency, text):
     from .engine import supported_for_auto
     if unsupported_stack(text):
         return False
     registry = capabilities(agency)
     wasi = registry["WASI"]["активен"]
+    if WEB.search(text):
+        return registry["Docker"]["проверенный образ доступен"]
     if re.search(r"python|\.py\b|питон", text, re.I):
         if re.search(r"телеграм|telegram|парсинг сайтов|внешн\w+ (?:сервис|api)|деплой|хостинг", text, re.I):
             return False
@@ -48,6 +54,19 @@ def supports_offer(agency, text):
 def execution_spec(agency, brief, names):
     from .intelligent import MARK
     from .kwork_exchange import allowed_file
+    if (WEB.search(brief) and not unsupported_stack(brief) and agency.intelligent
+            and agency.store.settings()["mode"] in {"sandbox","full_auto","semi_auto"}
+            and capabilities(agency)["Docker"]["проверенный образ доступен"]
+            and all(n.endswith((".png",".jpg",".jpeg",".svg",".txt",".md",".json",".csv")) for n in names)
+            and len({n.casefold() for n in names})==len(names)):
+        from .project_runtime import safe, GuestError
+        try:
+            for n in names:
+                if "/" in n or safe(n) != n:
+                    return None
+        except GuestError:
+            return None
+        return {"kind":"technical_project","web":True,"attachments":names}
     if not names or not all(map(allowed_file, names)) or len(set(n.casefold() for n in names)) != len(names):
         return None
     text = brief.casefold()

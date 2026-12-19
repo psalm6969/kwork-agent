@@ -942,7 +942,7 @@ class SandboxRun:
 
     def public_spec(self):
         from .assessment import execution_spec
-        return execution_spec(self.agency, self.case.scope, [n for n in self.case.attachments if n != "ТЗ.pdf"])
+        return execution_spec(self.agency, self.case.title + " " + self.case.scope, [n for n in self.case.attachments if n != "ТЗ.pdf"])
 
     async def input(self, revision):
         if self.market.public and revision != 1:

@@ -88,6 +88,8 @@ def _browser_options(browser_type, options):
         "executable_path", "channel", "ignore_default_args", "proxy", "args"
     )):
         blocked()
+    if options.get("chromium_sandbox") is True:
+        options["channel"] = "chromium"  # bundled full Chromium, still offline
     return {**options, "args": list(_BROWSER_FLAGS)}
 
 

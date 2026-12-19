@@ -1,5 +1,6 @@
 """Project commands never run in the owner's shell."""
 import ast
+import base64
 from dataclasses import dataclass
 from io import BytesIO
 import json
@@ -16,17 +17,53 @@ from .wasm import Buffer, GuestError, PythonGuest
 def safe(name):
     parts = name.split("/")
     if (len(name) > 140 or len(parts) > 8 or not name.endswith(
-            (".py", ".md", ".html", ".css", ".js", ".json", ".txt", ".csv", ".sql"))
-            or any(not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", x) or x.endswith(".")
-                   or x.upper().split(".")[0] in {"CON", "PRN", "AUX", "NUL", "COM0", "LPT0",
+            (".py", ".md", ".html", ".css", ".js", ".json", ".txt", ".csv", ".sql", ".svg", ".jpg", ".jpeg", ".png"))
+            or any(not re.fullmatch(r"[a-zA-Z0-9_А-Яа-яЁё][a-zA-Z0-9_А-Яа-яЁё .-]*", x) or x.endswith((".", " "))
+                   or x.upper().split(".")[0].rstrip() in {"CON", "PRN", "AUX", "NUL", "COM0", "LPT0",
                        *(f"{prefix}{n}" for prefix in ("COM", "LPT") for n in range(1, 10))}
                    for x in parts)):
         raise GuestError("Unsafe project path")
     return name
 
 
+RASTER = (".png", ".jpg", ".jpeg")
+
+
+def file_bytes(name, text):
+    if not name.endswith(RASTER):
+        return text.encode()
+    data = base64.b64decode(text, validate=True)
+    if not data.startswith(b"\x89PNG\r\n\x1a\n" if name.endswith(".png") else b"\xff\xd8\xff"):
+        raise GuestError("Invalid raster")
+    return data
+
+
+def svg(text):
+    from defusedxml.ElementTree import fromstring
+    from xml.etree.ElementTree import ParseError
+    try:
+        root = fromstring(text, forbid_dtd=True)
+    except (ValueError, ParseError) as exc:
+        raise GuestError("Invalid SVG") from exc
+    allowed = "svg g title desc path circle ellipse line rect polygon polyline text tspan defs linearGradient radialGradient stop clipPath mask".split()
+    if not root.tag.endswith("}svg") or "<?" in text.removeprefix('<?xml version="1.0"?>'):
+        raise GuestError("Unsupported SVG document")
+    for element in root.iter():
+        if element.tag.removeprefix("{http://www.w3.org/2000/svg}") not in allowed:
+            raise GuestError("Active SVG element")
+        for key, value in element.attrib.items():
+            if (key.lower().startswith("on") or key.lower() in {"style","href","src"} or "}" in key
+                    or re.search(r"(?i)url|javascript:|data:|\\|/\*", value) and not re.fullmatch(r"url\(#[\w-]+\)", value)):
+                raise GuestError("Active SVG attribute")
+
+
 def source_text(name, text):
     """Disambiguate Python syntax only. Never drop comments, values or existing checks."""
+    if name.endswith(RASTER):
+        file_bytes(name, text)
+        return text
+    if name.endswith(".svg"):
+        svg(text)
     if not has_credentials(text):
         return text
     error = GuestError("Project requires private review")
@@ -85,7 +122,7 @@ def source_text(name, text):
 
 
 def validate(tree):
-    if not 1 <= len(tree) <= 80 or sum(len(t.encode()) for t in tree.values()) > 120000:
+    if not 1 <= len(tree) <= 80 or sum(len(t.encode()) for n,t in tree.items() if not n.endswith(RASTER)) > 120000 or sum(len(t) for t in tree.values()) > 4_000_000:
         raise GuestError("Project size outside limits")
     names = {safe(n).lower() for n in tree}
     if len(names) != len(tree) or any(x.startswith(y + "/") for x in names for y in names):
@@ -95,26 +132,29 @@ def validate(tree):
     return {name: source_text(name, text) for name, text in tree.items()}
 
 
-def unpack(data):
-    if len(data) > 1000000:
+def unpack(data, *, web=False):
+    if len(data) > (4_000_000 if web else 1000000):
         raise GuestError("Archive too large")
     tree = {}
     try:
         with ZipFile(BytesIO(data)) as z:
             if len(z.infolist()) > 120:
                 raise GuestError("Too many entries")
-            remaining = 120000
+            remaining = 3_000_000 if web else 120000
             for e in z.infolist():
                 if (e.orig_filename != e.filename or "\\" in e.filename or e.flag_bits & 1
                         or e.compress_type not in (ZIP_STORED, ZIP_DEFLATED)
                         or (e.external_attr >> 16) & 0o170000 not in (0, 0o100000, 0o040000)):
                     raise GuestError("Unsupported entry")
                 if e.is_dir():
+                    safe(e.filename + 'entry.txt')
                     continue
                 if e.filename in tree or e.file_size > remaining:
                     raise GuestError("Duplicate or oversized source")
                 remaining -= e.file_size
-                tree[safe(e.filename)] = z.read(e).decode("utf8")
+                name = safe(e.filename)
+                data = z.read(e)
+                tree[name] = base64.b64encode(data).decode() if name.endswith(RASTER) else data.decode("utf8")
     except (BadZipFile, NotImplementedError, zlib.error, EOFError) as exc:
         raise GuestError("Invalid project archive") from exc
     return validate(tree)
@@ -124,7 +164,7 @@ def pack(tree):
     out = BytesIO()
     with ZipFile(out, "w") as archive:
         for name, text in sorted(validate(tree).items()):
-            archive.writestr(ZipInfo(name), text.encode())
+            archive.writestr(ZipInfo(name), file_bytes(name, text))
     return out.getvalue()
 
 
@@ -167,7 +207,7 @@ class ProjectPython(PythonGuest):
             for name, text in validate(tree).items():
                 target = root / name
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(text.encode())
+                target.write_bytes(file_bytes(name, text))
             source = Path(tmp) / "stdin"
             source.write_bytes(stdin.encode())
             cfg = w.WasiConfig()

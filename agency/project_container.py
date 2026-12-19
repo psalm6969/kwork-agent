@@ -22,14 +22,16 @@ if (int((cg/'memory.max').read_text()) > 384*1024**2 or
     int((cg/'pids.max').read_text()) > 48 or int(quota) > int(period)
     or os.getuid() != 65534 or set(os.listdir('/sys/class/net')) != {'lo'}):
     sys.exit(125)
-tree,args,data=json.load(sys.stdin)
+tree,args,data=json.loads(sys.stdin.buffer.readline())
 for name,value in tree.items():
     p=Path(name)
     p.parent.mkdir(parents=True,exist_ok=True)
-    p.write_bytes(value.encode())
-Path('/tmp/input').write_bytes(data.encode())
-with open('/tmp/input','rb') as stream:
-    os.dup2(stream.fileno(),0)
+    import base64
+    p.write_bytes(base64.b64decode(value) if name.endswith((".png",".jpg",".jpeg")) else value.encode())
+if data is not None:
+    Path('/tmp/input').write_bytes(data.encode())
+    with open('/tmp/input','rb') as stream:
+        os.dup2(stream.fileno(),0)
 os.execvpe(args[0],args,{'HOME':'/tmp','PATH':'/usr/local/bin:/usr/bin:/bin',
     'PYTHONPATH':'/work:/work/vendor','PIP_NO_INDEX':'1','PIP_DISABLE_PIP_VERSION_CHECK':'1',
     'npm_config_offline':'true','npm_config_audit':'false','npm_config_fund':'false'})
@@ -91,6 +93,10 @@ class ContainerProject:
         if len(stdin.encode()) > 256000:
             raise GuestError("Input too large")
         payload = json.dumps([validate(tree), argv, stdin]).encode()
+        cli, args, env, name = self.command()
+        return self.execute(cli, args, env, name, payload)
+
+    def command(self):
         name = "agency-test-" + uuid4().hex
         # Fixed local transport, never inherit DOCKER_HOST or the caller's current context.
         endpoint = "npipe:////./pipe/docker_engine" if os.name == "nt" else "unix:///var/run/docker.sock"
@@ -103,6 +109,10 @@ class ContainerProject:
                       "--tmpfs=/tmp:rw,nosuid,nodev,size=32m,mode=1777",
                       "--workdir=/work", "--entrypoint=/usr/local/bin/python",
                       self.image, "-I", "-S", "-c", _BOOT]
+        return cli, args, env, name
+
+    @staticmethod
+    def execute(cli, args, env, name, payload):
         out, err = Buffer(65536), Buffer(8192)
 
         def collect(pipe, sink):

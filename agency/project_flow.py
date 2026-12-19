@@ -9,7 +9,8 @@ from .materials import publish
 from .orders import OrderError, digest, overdue
 from .platform import drain_thread
 from .privacy import has_credentials
-from . import project_qa
+from . import project_qa, web_qa
+from .project_runtime import RASTER
 from .project_runtime import ProjectPython, edit, pack, unpack
 from .store import now
 from .wasm import GuestError
@@ -60,17 +61,29 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
     checks = worker.project_checks.get(oid)
     if (checks and len(checks) > 32) or has_credentials(brief):
         raise OrderError("Independent checks and a public brief are required")
-    name = spec.get("source", "project.zip")
-    source = orders.confined(directory / "input" / name, directory / "input")
-    archive = inputs.capture(source)
-    original = tree = unpack(archive.data)
-    if not any(path.endswith(".py") for path in tree):
-        raise OrderError("No Python entry point for independent project QA")
-    contract = project_qa.derive(brief, original)
+    web = spec.get("web") is True
+    captured = {}
     runtime = worker.project_runtime
+    instruction = INSTRUCTION
+    if web:
+        from .project_container import ContainerProject, IMAGE
+        if type(runtime) is not ContainerProject or runtime.image != IMAGE or not runtime.wsl or checks:
+            raise OrderError("Web QA requires isolated Docker and independent checks")
+        original = tree = web_qa.assets(orders, directory, inputs, spec.get("attachments", []), captured)
+        contract = {"protected": list(original), "boundary": []}
+        instruction += web_qa.BUILD
+    else:
+        name = spec.get("source", "project.zip")
+        source = orders.confined(directory / "input" / name, directory / "input")
+        archive = inputs.capture(source)
+        captured["input/" + name] = archive.checksum
+        original = tree = unpack(archive.data)
+        if not any(path.endswith(".py") for path in tree):
+            raise OrderError("No Python entry point for independent project QA")
+        contract = project_qa.derive(brief, original)
     if runtime is None:
         runtime = worker.project_runtime = await drain_thread(lambda: ProjectPython(fuel=18_000_000_000))
-    version = fingerprint_of(["project-v1", hashes, archive.checksum, runtime.tools, INSTRUCTION])
+    version = fingerprint_of(["project-v1", hashes, captured if web else archive.checksum, runtime.tools, instruction])
     stop = db.path.parent / "stop.flag"
 
     def guard():
@@ -102,6 +115,8 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
 
     async def acceptance(_):
         await quota_guard()
+        if web:
+            return await worker.ask("simple", web_qa.PROMPT, {"brief":brief}, web_qa.PLAN)
         return await worker.ask("simple", project_qa.INSTRUCTION, {"brief": brief, "source": original,
                                 "derived": contract}, project_qa.PLAN)
 
@@ -110,8 +125,11 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         guard()
         review = await worker.dag.execute(f"{oid}/project/{version}/criteria-v2", [
             Node("criteria", "QA", acceptance, context={"brief": brief, "contract": contract})])
-        checks = project_qa.compile_plan(review["criteria"], original)
-        checks = project_qa.check_coverage(checks, contract)
+        if web:
+            checks = review["criteria"]["cases"]
+        else:
+            checks = project_qa.compile_plan(review["criteria"], original)
+            checks = project_qa.check_coverage(checks, contract)
         criteria = [c["criterion"] for c in review["criteria"]["cases"]]
     else:
         checks = project_qa.with_examples(checks, contract)
@@ -124,7 +142,7 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
     async def develop(ctx):
         await quota_guard()
         return await worker.task(oid, "Developer", turn, "Edit project", payload,
-                                 lambda: worker.ask("execution", INSTRUCTION, {**payload, "plan": ctx["plan"]}, PATCH),
+                                 lambda: worker.ask("execution", instruction, {**payload, "plan": ctx["plan"]}, PATCH),
                                  fingerprint=version, model_task="execution")
 
     async def execute(_):
@@ -143,10 +161,12 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         if any(row["exit"] for row in ctx["commands"]):
             return {"passed": False, "error": "command failed"}
         # Reopen the exact distribution, with fresh instances for each hidden check.
-        distribution = unpack(data)
+        distribution = unpack(data, web=web)
         for name in set(getattr(runtime, "protected", ())).union(contract["protected"]):
             if name in original and distribution.get(name) != original[name]:
                 return {"passed": False, "error": "Protected source changed"}
+        if web:
+            return await web_qa.review(worker,runtime,distribution,checks,guard,quota_guard,brief,directory,sha(data))
         results = []
         for argv, stdin, expected in checks:
             guard()
@@ -160,6 +180,9 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
     for turn in (1, 2):
         guard()
         payload = {"files": tree, "previous": feedback, "revision": version}
+        if web:
+            payload["files"] = {n:("[image]" if n.endswith(RASTER) else t) for n,t in tree.items()}
+            payload["selectors"] = sorted({s["selector"] for c in checks for s in c["steps"] if s["selector"]})
         key = f"{oid}/project/{version}/{turn}/{fingerprint_of(payload)}"
         proposal = (await worker.dag.execute(key, [
             Node("plan", "Project Manager", plan, context={"brief": brief, "revision": version}),
@@ -193,7 +216,7 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         if digest(output) != verdict["artifact"]:
             raise OrderError("Distribution changed")
         guard()
-        orders.certify(oid, report, {**hashes, "input_snapshot": True, "inputs": {f"input/{name}": archive.checksum},
+        orders.certify(oid, report, {**hashes, "input_snapshot": True, "inputs": captured,
             "execution": version, "file": output.name, "status": "qa_passed", "sha256": sha(data),
             "qa_policy": fingerprint_of([checks,contract]), "criteria": criteria, "derived": contract,
             "qa": verdict, "attempt": turn,

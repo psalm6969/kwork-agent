@@ -205,7 +205,7 @@ class MarketOrders:
         if missing:
             return {"state": "approval_required", "order": local,
                     "actions": [self.stage_download(platform, key, item["key"]) for item in missing]}
-        if not attachments:
+        if not attachments and not execution_spec(self.agency, row["brief"], []):
             return {"state": "awaiting_input", "order": local}
         self.verify_order_inputs(row, self.require_current_order(row))
         queued = self.agency.enqueue_order(local)

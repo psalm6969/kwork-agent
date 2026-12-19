@@ -305,18 +305,18 @@ class Codex:
         # Backward-compatible diagnostic. Only the official provider limit stops calls.
         return []
 
-    async def run(self, task, prompt, schema, *, role_skills=()):
+    async def run(self, task, prompt, schema, *, role_skills=(), images=()):
         async with self._slots, self.host_slot():
             if self._official_pause > time.time():
                 raise CodexLimitError("Официальный лимит Codex исчерпан", retry_at=self._official_pause, launched=False)
             try:
-                return await self._run(task, prompt, schema, role_skills=role_skills)
+                return await self._run(task, prompt, schema, role_skills=role_skills, **({'images': images} if images else {}))
             except CodexLimitError as exc:
                 if exc.launched or "Официальный" in str(exc):
                     self._official_pause = exc.retry_at or time.time() + 600
                 raise
 
-    async def _run(self, task, prompt, schema, *, role_skills):
+    async def _run(self, task, prompt, schema, *, role_skills, images=()):
         model, effort = route(task)
         with tempfile.TemporaryDirectory(prefix="kwork-codex-") as scratch:
             root = Path(scratch)
@@ -345,6 +345,12 @@ class Codex:
                 "--model", model, "--json", "--output-schema", str(root / "schema.json"),
                 "--output-last-message", str(result), "-",
             ]
+            for index, data in enumerate(images):
+                if index >= 6 or not data.startswith(b"\x89PNG\r\n\x1a\n") or len(data) > 8_000_000:
+                    raise CodexError("Invalid screenshot")
+                path = root / f"view-{index}.png"
+                path.write_bytes(data)
+                args[3:3] = ["--image", str(path)]
             if self.journal:
                 key = self.journal.codex_context(model, effort, prompt, schema)
                 trace = lambda **fields: self.journal.codex_update(key, **fields)
