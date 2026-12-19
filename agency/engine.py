@@ -623,6 +623,10 @@ class Agency:
                     ORDER BY a.created_at DESC LIMIT 1),0) DESC, o.created_at LIMIT 40""",
                     ("approved" if semi else "draft", settings["auto_since"], settings["min_budget"], live,
                      settings["cold_start"]))
+            if not sandbox and not semi and not live:
+                from .assessment import supports_offer
+                rows = [item for item in rows if supports_offer(self, " ".join(
+                    item[k] for k in ("project_title", "project_description", "title", "body")))]
             row = next((item for item in rows if (sandbox and item["platform"] == "sandbox")
                         or (not sandbox and item["platform"] == "kwork" and (not live or
                             supported_for_auto(item["project_title"], item["project_description"])))), None)

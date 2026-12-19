@@ -116,6 +116,16 @@ async def run_worker(agency, executor, local, codex_enabled):
     if agency.stopped() or agency.store.settings()["halted"]:
         raise RuntimeError("Остановка сохранена. Снимите её командой resume.")
     agency.store.recover()
+    if agency.intelligent and not local:
+        from .project_container import ContainerProject, IMAGE, image_ready
+        from .wasm import PythonGuest, GuestError
+        try:
+            agency.intelligent.guest = await asyncio.to_thread(PythonGuest, fuel=120_000_000_000)
+        except (GuestError, ImportError, OSError, RuntimeError) as exc:
+            agency.store.error("WASI", str(exc))
+        agency.container_ready = await asyncio.to_thread(image_ready)
+        if agency.container_ready:
+            agency.intelligent.project_runtime = ContainerProject(IMAGE, wsl=True)
     if codex_enabled:
         try:
             auth = await agency.codex.check_login()

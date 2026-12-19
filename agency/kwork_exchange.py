@@ -14,7 +14,7 @@ from .platform import (MarketplaceAttachment, MarketplaceDetails, MarketplaceMes
 
 
 HOST = "kwork.ru"
-FILE_TYPES = {".csv", ".tsv", ".xlsx", ".pdf", ".docx", ".txt", ".json", ".md", ".png", ".jpg", ".jpeg"}
+FILE_TYPES = {".zip", ".csv", ".tsv", ".xlsx", ".pdf", ".docx", ".txt", ".json", ".md", ".png", ".jpg", ".jpeg"}
 ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 MAX_FILE = 20_000_000
 ORDER_ROOT = "main,.track-page,[data-order-id]"

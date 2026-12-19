@@ -5,6 +5,7 @@ import sqlite3
 import json
 
 from .approvals import Actions
+from .assessment import execution_spec
 from .orders import OrderError, digest
 from .platform import MarketplaceAttachment, MarketplaceRef, PlatformError, drain_thread, order_revision
 from .store import now
@@ -187,17 +188,10 @@ class MarketOrders:
             return {"state": "unverified_order", "order": row["local_order"]}
         attachments = json.loads(row["attachments"] or "[]")
         if not row["local_order"]:
-            # Determine local execution only for the existing, verifiable single-file routes.
-            brief = row["brief"].casefold()
-            filename = attachments[0]["name"] if len(attachments) == 1 else ""
-            kind = None
-            if filename.lower().endswith(".xlsx") and ("дубл" in brief or "пробел" in brief):
-                kind = "clean_excel"
-            elif filename.lower().endswith(".csv") and "продаж" in brief and ("свод" in brief or "итог" in brief):
-                kind = "sales_summary"
-            if not kind:
+            spec = execution_spec(self.agency, row["brief"], [item["name"] for item in attachments])
+            if not spec:
                 return {"state": "scope_review", "order": None}
-            local = await self.import_order(platform, key, {"kind": kind, "source": filename})
+            local = await self.import_order(platform, key, spec)
             row = self.record(platform, "order", key)
         else:
             local = row["local_order"]
@@ -236,14 +230,10 @@ class MarketOrders:
                 return False
             workspace = self.agency.orders.workspace(name)
             spec = json.loads(self.agency.orders.confined(workspace / "requirements.json", workspace).read_text(encoding="utf-8"))
-            uploaded = {item.name for item in details.attachments}
-            required = set(spec.get("attachments") or [spec.get("source")])
-            old_brief = self.agency.orders.confined(workspace / "task.md", workspace).read_text(encoding="utf-8")
-            if old_brief != details.brief or not required <= uploaded:
-                if not self.agency.intelligent:
-                    return False
-                spec = {**spec, "kind": "intelligent", "attachments": sorted(uploaded)}
-                spec.pop("source", None)
+            updated = execution_spec(self.agency, details.brief, [item.name for item in details.attachments])
+            if not updated:
+                return False
+            spec = {**updated, **({"deadline": spec["deadline"]} if "deadline" in spec else {})}
             if self.store.query("""SELECT 1 FROM external_actions WHERE platform=? AND kind='delivery' AND target=?
                                   AND state IN ('executing','unknown')""", (platform, key)):
                 return False

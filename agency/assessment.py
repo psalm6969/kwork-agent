@@ -17,6 +17,8 @@ def capabilities(agency):
     return {
         "подтверждено": ["CSV, JSON, проверка таблиц Excel средствами Python",
                          "многофайловые Python-проекты, тесты и правки в изоляции"],
+        "технический маршрут": "ZIP до 80 текстовых файлов, 120000 байт, Python CLI с JSON-ответом. "
+                               "Только локальные проверки. Не обещать Node-проекты, сеть или установку пакетов.",
         "WASI": {"активен": wasi, "Python": RELEASE, "вход/выход байт": [MAX_INPUT, MAX_OUTPUT],
                  "ограничения": "стандартная библиотека, без сети и pip"},
         "Docker": {"проверенный образ доступен": getattr(agency, "container_ready", False),
@@ -24,6 +26,50 @@ def capabilities(agency):
                    "ограничения": "без сети, произвольные зависимости и заказ на Node целиком не подтверждены"},
         "не подтверждено": "pandas/openpyxl в госте, внешние сервисы, доступы клиента и произвольный npm/pip",
     }
+
+
+def unsupported_stack(text):
+    return re.search(r"\b(?:vba|xlsm|dax|pandas|openpyxl|selenium|playwright|node\.?js|npm|django|flask)\b|макрос", text, re.I)
+
+
+def supports_offer(agency, text):
+    from .engine import supported_for_auto
+    if unsupported_stack(text):
+        return False
+    registry = capabilities(agency)
+    wasi = registry["WASI"]["активен"]
+    if re.search(r"python|\.py\b|питон", text, re.I):
+        if re.search(r"телеграм|telegram|парсинг сайтов|внешн\w+ (?:сервис|api)|деплой|хостинг", text, re.I):
+            return False
+        return wasi or registry["Docker"]["проверенный образ доступен"]
+    return supported_for_auto("", text) or (wasi and bool(re.search(r"excel|xlsx", text, re.I)))
+
+
+def execution_spec(agency, brief, names):
+    from .intelligent import MARK
+    from .kwork_exchange import allowed_file
+    if not names or not all(map(allowed_file, names)) or len(set(n.casefold() for n in names)) != len(names):
+        return None
+    text = brief.casefold()
+    source = names[0] if len(names) == 1 else ""
+    if unsupported_stack(text):
+        return None
+    complex_sheet = re.search(r"формул|несколько листов|сверк|объедин|группир|диаграм|аналит|отч[её]т", text)
+    if source.lower().endswith(".xlsx") and not complex_sheet and ("дубл" in text or "пробел" in text):
+        return {"kind": "clean_excel", "source": source}
+    if not complex_sheet and source.lower().endswith(".csv") and "продаж" in text and ("свод" in text or "итог" in text):
+        return {"kind": "sales_summary", "source": source}
+    if not agency.intelligent or agency.store.settings()["mode"] not in {"full_auto", "semi_auto"}:
+        return None
+    registry = capabilities(agency)
+    wasi = registry["WASI"]["активен"]
+    if source.lower().endswith(".zip") and re.search(r"python|\.py\b|питон", text):
+        if wasi or registry["Docker"]["проверенный образ доступен"]:
+            return {"kind": "technical_project", "source": source}
+    if (wasi and len(names) <= 16 and re.search(r"excel|xlsx|таблиц|отч[её]т", text)
+            and all(MARK.fullmatch(n) and n.lower().endswith((".csv", ".json", ".xlsx", ".tsv")) for n in names)):
+        return {"kind": "intelligent", "attachments": names, "deliverable": "xlsx"}
+    return None
 
 
 def resources(agency):

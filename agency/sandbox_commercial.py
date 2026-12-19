@@ -8,8 +8,8 @@ from pathlib import Path
 from openpyxl import Workbook
 from .sandbox_cases import Case
 from .project_runtime import pack
+from .project_container import IMAGE
 
-IMAGE = "sha256:95689796ad45b7b23fe07d9d4aef5f91be88c450df1c3ee73eaf290e5910d5a9"
 OFFERS = {}
 TERMS = {}
 

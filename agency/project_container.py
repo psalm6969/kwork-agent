@@ -42,6 +42,18 @@ def wsl_cli():
             "/usr/bin/docker", "--host", "unix:///run/user/1000/docker.sock"]
 
 
+IMAGE = "sha256:95689796ad45b7b23fe07d9d4aef5f91be88c450df1c3ee73eaf290e5910d5a9"
+
+
+def image_ready():
+    try:
+        result = subprocess.run([*wsl_cli(), "image", "inspect", "--format", "{{.Id}}", IMAGE],
+                                timeout=45, capture_output=True)
+        return result.returncode == 0 and result.stdout.strip() == IMAGE.encode()
+    except (KeyError, OSError, subprocess.TimeoutExpired):
+        return False
+
+
 class ContainerProject:
     def __init__(self, image, *, wsl=False):
         self.wsl = wsl

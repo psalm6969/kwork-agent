@@ -71,3 +71,68 @@ def test_full_auto_order_revision_and_receipt_at_zero_connects(tmp_path):
         assert store.query("SELECT payment_state FROM market_expectations") == [{"payment_state": "confirmed"}]
         assert store.query("SELECT kind,amount_kopecks FROM market_finance") == [{"kind": "income", "amount_kopecks": 100000}]
     asyncio.run(check())
+
+
+def test_production_project_route_and_qa(tmp_path):
+    import json
+    from agency.codex import CodexResult
+    from agency.intelligent import IntelligentOrders
+    from agency.project_runtime import pack
+    from agency.project_qa import PLAN
+    from agency.wasm import PythonGuest
+    from agency.assessment import execution_spec, supports_offer
+
+    class Offline:
+        async def run(self, task, prompt, schema):
+            if schema == PLAN:
+                answer = dict(uncertainties=[], cases=[
+                    dict(criterion="square", entry="main.py", arguments=[str(n)], stdin="",
+                         expected_json=json.dumps({"square": n*n})) for n in (0, -3, 8)])
+            else:
+                answer = dict(summary="square", limitations="", commands=[
+                    dict(argv=["python", "main.py", "4"], stdin="")],
+                    edits=[dict(path="main.py", delete=False,
+                                text="import sys,json\nprint(json.dumps(dict(square=int(sys.argv[1])**2)))")])
+            return CodexResult(answer, "offline", "low", 0, {})
+
+    ref = MarketplaceRef("79", "/track?id=79", "Python")
+    source = MarketplaceAttachment("src", "client.zip")
+    brief = "Fix Python CLI main.py. Square argv[1]. Return JSON with keys square."
+
+    class Adapter:
+        name = "kwork"
+
+        async def read_order(self, target):
+            return MarketplaceDetails(target, brief, attachments=(source,), observed_state="active")
+
+        async def download_order_attachment(self, target, item, path, before):
+            before()
+            path.write_bytes(pack({"main.py": "print(0)"}))
+            return Submission("confirmed", "fixture")
+
+    async def check():
+        store = Store(tmp_path / "local.db")
+        store.update(mode="full_auto", mvp_verified=True)
+        orders = OrderExecutor(tmp_path / "orders", store)
+        worker = IntelligentOrders(orders, Offline(), None, tmp_path / "library", full_auto=True)
+        agency = Agency(store, [Adapter()], orders=orders, intelligent=worker, stop_file=tmp_path / "stop.flag")
+        agency.can_release = lambda *args: True
+        bridge = MarketOrders(agency)
+        bridge.register_reference("kwork", "order", ref)
+        assert (await bridge.advance("kwork", ref.key))["state"] == "scope_review"
+        assert not supports_offer(agency, brief)
+        agency.container_ready = True
+        assert execution_spec(agency, brief, ["client.zip"])["kind"] == "technical_project"
+        agency.container_ready = False
+        worker.guest = PythonGuest()
+        assert supports_offer(agency, brief)
+        assert not supports_offer(agency, "Python Django")
+        assert execution_spec(agency, "Отчёт Excel", ["a.csv", "b.csv"])["kind"] == "intelligent"
+        assert not execution_spec(agency, brief, ["../bad.zip"])
+        pending = await bridge.advance("kwork", ref.key)
+        assert await bridge._automatic_action(pending["actions"][0])
+        assert (await bridge.advance("kwork", ref.key))["state"] == "queued"
+        assert await agency.process_batch()
+        assert orders.verified_delivery(pending["order"]).name == "project.zip"
+        assert (await bridge.advance("kwork", ref.key))["state"] == "approval_required"
+    asyncio.run(check())

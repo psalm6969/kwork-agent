@@ -368,9 +368,12 @@ class IntelligentOrders:
         build_fingerprint = fingerprint_of([fingerprint, source_lookup, guest_kind])
         calculation = None
         commitments = []
-        if (self.store.simulation and semantic_qa and guest_kind=="wasi-memory-v3" and format_=="xlsx"
+        if (semantic_qa and guest_kind=="wasi-memory-v3" and format_=="xlsx"
                 and len(files)==1 and files[0].suffix==".xlsx"):
-            if self.store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sandbox_dialog'"):
+            if not self.store.simulation:
+                commitments = [r["body"] for r in self.store.query(
+                    "SELECT body FROM messages WHERE order_id=? AND direction='outbound' ORDER BY id", (order_id,))]
+            elif self.store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sandbox_dialog'"):
                 commitments = [r["body"] for r in self.store.query(
                     """SELECT body FROM messages m JOIN sandbox_dialog d ON m.id=d.message_id
                        WHERE m.order_id=? AND d.event_key LIKE '%/reply-%' ORDER BY m.id""",

@@ -514,8 +514,7 @@ class SandboxRun:
     @classmethod
     def marketplace(cls, root, keys=None, *, model=None, guest=None):
         """One wallet, store, worker budget and lease. Each buyer owns its dialogue and revisions."""
-        import subprocess
-        from .project_container import wsl_cli
+        from .project_container import image_ready
         store = Store(Path(root).resolve() / "sandbox.sqlite3", simulation=True)
         store.write("CREATE TABLE IF NOT EXISTS sandbox_batch(id INTEGER PRIMARY KEY CHECK(id=1), cases TEXT NOT NULL)")
         batch = store.query("SELECT cases FROM sandbox_batch")
@@ -538,14 +537,7 @@ class SandboxRun:
             runs[key] = run
         first = runs[keys[0]]
         clients = {k: v.market for k, v in runs.items()}
-        ready = False
-        if isinstance(model, Codex) and any(c.runtime is not None for c in clients.values()):
-            try:
-                inspect = subprocess.run([*wsl_cli(), "image", "inspect", "--format", "{{.Id}}", IMAGE],
-                                         timeout=45, capture_output=True)
-                ready = inspect.returncode == 0 and inspect.stdout.strip() == IMAGE.encode()
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+        ready = isinstance(model, Codex) and any(c.runtime is not None for c in clients.values()) and image_ready()
         for run in runs.values():
             run.market.clients = clients
             run.agency.container_ready = ready

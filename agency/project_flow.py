@@ -50,14 +50,22 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
 
     orders, db = worker.orders, worker.store
     if not db.simulation and worker.allowed_mode != "dry_run":
-        raise OrderError("Technical projects require isolated acceptance")
+        from .project_container import ContainerProject, IMAGE
+        runtime = worker.project_runtime
+        if (worker.allowed_mode not in {"semi_auto", "full_auto"} or worker.project_checks
+                or runtime is not None and not (type(runtime) is ProjectPython or
+                    type(runtime) is ContainerProject and runtime.wsl and runtime.image == IMAGE)):
+            raise OrderError("Technical projects require isolated execution and independent QA")
     # Acceptance vectors belong to the trusted caller, never to the incoming ZIP or model.
     checks = worker.project_checks.get(oid)
     if (checks and len(checks) > 32) or has_credentials(brief):
         raise OrderError("Independent checks and a public brief are required")
-    source = orders.confined(directory / "input/project.zip", directory / "input")
+    name = spec.get("source", "project.zip")
+    source = orders.confined(directory / "input" / name, directory / "input")
     archive = inputs.capture(source)
     original = tree = unpack(archive.data)
+    if not any(path.endswith(".py") for path in tree):
+        raise OrderError("No Python entry point for independent project QA")
     contract = project_qa.derive(brief, original)
     runtime = worker.project_runtime
     if runtime is None:
@@ -68,7 +76,7 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
     def guard():
         settings = db.settings()
         if (stop.exists() or settings["halted"] or settings["paused"] or overdue(spec)
-                or (not db.simulation and settings["mode"] != "dry_run")):
+                or (not db.simulation and settings["mode"] != worker.allowed_mode)):
             raise OrderError("Project paused or expired")
         inputs.verify(compare_original_bytes=True)
 
@@ -184,7 +192,7 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         if digest(output) != verdict["artifact"]:
             raise OrderError("Distribution changed")
         guard()
-        orders.certify(oid, report, {**hashes, "input_snapshot": True, "inputs": {"input/project.zip": archive.checksum},
+        orders.certify(oid, report, {**hashes, "input_snapshot": True, "inputs": {f"input/{name}": archive.checksum},
             "execution": version, "file": output.name, "status": "qa_passed", "sha256": sha(data),
             "qa_policy": fingerprint_of([checks,contract]), "criteria": criteria, "derived": contract,
             "qa": verdict, "attempt": turn,
