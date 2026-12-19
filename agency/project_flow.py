@@ -72,6 +72,14 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         original = tree = web_qa.assets(orders, directory, inputs, spec.get("attachments", []), captured)
         contract = {"protected": list(original), "boundary": []}
         instruction += web_qa.BUILD
+        if spec.get("approved"):
+            name, checksum = spec["approved"]
+            item = inputs.capture(orders.confined(directory/"input"/name,directory/"input"),expected=checksum)
+            captured["input/"+name] = item.checksum
+            tree = unpack(item.data,web=True)
+            if any(tree.get(n)!=t for n,t in original.items()):
+                raise OrderError("Pilot assets changed")
+            instruction += " Extend the approved draft, retaining existing functionality."
     else:
         name = spec.get("source", "project.zip")
         source = orders.confined(directory / "input" / name, directory / "input")

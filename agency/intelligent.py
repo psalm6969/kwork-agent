@@ -275,6 +275,10 @@ class IntelligentOrders:
             files.append(inputs.capture(self.orders.confined(directory / "input" / name, directory / "input")))
             if sum(len(file.data) for file in files) > MAX_INPUT:
                 raise OrderError("Превышен лимит вложений")
+        if spec.get("approved"):
+            approved, checksum = spec["approved"]
+            if inputs.hashes.get("input/"+approved)!=checksum:
+                raise OrderError("Изменился согласованный образец")
         snapshot = {name: inputs.hashes[f"input/{name}"] for name in names}
         inputs.verify(compare_original_bytes=True)
         snapshot_hash = hashlib.sha256(encode([snapshot, request_hashes, seeds]).encode()).hexdigest()
