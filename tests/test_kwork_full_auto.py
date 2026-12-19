@@ -136,3 +136,36 @@ def test_production_project_route_and_qa(tmp_path):
         assert orders.verified_delivery(pending["order"]).name == "project.zip"
         assert (await bridge.advance("kwork", ref.key))["state"] == "approval_required"
     asyncio.run(check())
+
+
+def test_production_scheduler_parallel_orders(tmp_path, monkeypatch):
+    from threading import Barrier, get_ident
+    from agency.main import scheduler
+    from agency.orders import JOBS
+
+    store = Store(tmp_path / "scheduler.db")
+    store.update(mode="full_auto", mvp_verified=True, cold_start=True, max_active_orders=2)
+    orders = OrderExecutor(tmp_path / "orders", store)
+    agency = Agency(store, [], orders=orders, stop_file=tmp_path / "stop.flag", external_writes=False)
+    transform, filename, ext = JOBS["sales_summary"]
+    both_running, threads = Barrier(2, timeout=5), set()
+
+    def synchronized(source, out):
+        threads.add(get_ident())
+        both_running.wait()
+        return transform(source, out)
+
+    monkeypatch.setitem(JOBS, "sales_summary", (synchronized, filename, ext))
+    for oid in ("first", "second"):
+        home = orders.create(oid, "CSV", {"kind": "sales_summary", "source": "input.csv"})
+        (home / "input/input.csv").write_text(f"category,amount\n{oid},12\n", encoding="utf8")
+        assert agency.enqueue_order(oid)
+
+    async def end_tick(seconds):
+        agency.stop()
+    monkeypatch.setattr("agency.main.asyncio.sleep", end_tick)
+    asyncio.run(scheduler(agency))
+    assert len(threads) == 2
+    assert store.query("SELECT state,attempts FROM tasks ORDER BY id") == [{"state": "done", "attempts": 1}] * 2
+    for oid in ("first", "second"):
+        assert oid in orders.verified_delivery(oid).read_text(encoding="utf-8-sig")
