@@ -111,9 +111,10 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         review = await worker.dag.execute(f"{oid}/project/{version}/criteria-v2", [
             Node("criteria", "QA", acceptance, context={"brief": brief, "contract": contract})])
         checks = project_qa.compile_plan(review["criteria"], original)
-        project_qa.check_coverage(checks, contract)
+        checks = project_qa.check_coverage(checks, contract)
         criteria = [c["criterion"] for c in review["criteria"]["cases"]]
-    checks = list(checks)
+    else:
+        checks = project_qa.with_examples(checks, contract)
     for probe in contract["boundary"]:
         if probe not in checks:
             checks.append(probe)

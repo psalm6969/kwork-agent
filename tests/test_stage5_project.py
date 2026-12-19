@@ -121,3 +121,68 @@ def test_actual_qa_retry_restart_and_stop(tmp_path,runtime):
     (home/"output/project.zip").write_bytes(b"tampered")
     with pytest.raises(OrderError):
         orders.verified_delivery("probe")
+
+
+RANGE_BRIEF = ("Run python main.py --from A --to B. Return JSON with keys sum. "
+               "Sum all integers from A to B inclusive. 1 to 3 gives 6, 4 to 6 gives 15.")
+
+
+class RangeFixture:
+    def __init__(self, constant, vectors):
+        self.constant, self.vectors = constant, vectors
+
+    async def run(self, task, prompt, schema):
+        from agency.project_qa import PLAN
+        if schema == PLAN:
+            data = dict(uncertainties=[], cases=[
+                dict(criterion="range", entry="main.py", arguments=["--from", str(a), "--to", str(a+2)],
+                     stdin="", expected_json='{"sum":%d}' % total) for a, total in self.vectors])
+        else:
+            source = ("print('{\"sum\":6}')" if self.constant else
+                      "import sys,json\nprint(json.dumps(dict(sum=sum(range(int(sys.argv[2]),int(sys.argv[4])+1)))))")
+            data = dict(summary="candidate", limitations="", edits=[dict(path="main.py", delete=False, text=source)],
+                        commands=[dict(argv=["python", "main.py", "--from", "1", "--to", "3"], stdin="")])
+        return CodexResult(data, "offline", "low", 0, {})
+
+
+@pytest.mark.parametrize("constant,vectors,passed", [
+    (True, [(1, 6), (4, 6), (8, 6)], False),
+    (True, [(1, 6), (4, 15), (8, 27)], False),
+    (False, [(1, 6), (4, 6), (8, 6)], False),
+    (True, [(1, 6), (2, 6), (8, 6)], False),
+    (False, [(1, 6), (4, 15), (8, 27)], True),
+    (False, [(1, 6), (2, 9), (8, 27)], True),
+])
+def test_customer_examples(tmp_path, runtime, constant, vectors, passed):
+    import json
+    orders = OrderExecutor(tmp_path / "orders", Store(tmp_path / "test.db"))
+    orders.store.update(mode="full_auto", mvp_verified=True)
+    home = orders.create("range", RANGE_BRIEF, {"kind": "technical_project"})
+    (home / "input/project.zip").write_bytes(pack({"main.py": "print(0)"}))
+    flow = IntelligentOrders(orders, RangeFixture(constant, vectors), None, tmp_path / "library",
+                             full_auto=True, project_runtime=runtime)
+    result = asyncio.run(flow.run("range"))
+    if passed:
+        assert result.status == "qa_passed", result.message
+        report = json.loads(result.qa_report.read_bytes())
+        assert report["qa"]["checks"] == [True] * (3 if vectors[1][0] == 4 else 4)
+        assert orders.verified_delivery("range").name == "project.zip"
+    else:
+        assert result.status == "needs_review", result.status
+        with pytest.raises(OrderError):
+            orders.verified_delivery("range")
+
+
+def test_explicit_customer_cli_oracles():
+    from agency.project_qa import derive, check_coverage
+    files = {"main.py": "print(0)"}
+    brief = 'python main.py 8 10 -> {"total":27}'
+    explicit = derive(RANGE_BRIEF + " 8–10 → 27.", files)
+    assert [value for _, _, value in check_coverage([], explicit)] == [{"sum": 6}, {"sum": 15}, {"sum": 27}]
+    contract = derive(brief, files)
+    assert check_coverage([], contract) == [(["python", "main.py", "8", "10"], "", {"total": 27})]
+    with pytest.raises(OrderError, match="Conflicting customer"):
+        check_coverage([], derive(brief + ' python main.py 8 10 -> {"total":6}', files))
+    with pytest.raises(OrderError, match="contradicts"):
+        check_coverage([(["python", "main.py", "--from", "4", "--to", "6"], "", {"sum": 6})],
+                       derive(RANGE_BRIEF, files))
