@@ -143,8 +143,10 @@ class OrderExecutor:
             raise OrderError("Путь выходит за пределы папки заказа")
         return path
 
-    def create(self, order_id, task, requirements, *, replaces=None):
+    def create(self, order_id, task, requirements, *, replaces=None, resume=False):
         directory = self.workspace(order_id)
+        if resume and (not self.store or not self.store.simulation):
+            raise OrderError("Восстановление рабочей папки доступно только в Sandbox")
         if not self.store:
             return self._create_files(directory, task, requirements)
         with self.store.connection(immediate=True) as db:
@@ -158,23 +160,37 @@ class OrderExecutor:
                     AND json_extract(payload,'$.order_id')=?""", (replaces,))
             if self.store.active_count(db) >= self.store.active_limit(settings):
                 raise OrderError("Достигнут предел активных заказов")
-            self._create_files(directory, task, requirements)
+            self._create_files(directory, task, requirements, resume=resume)
             db.execute("INSERT INTO orders VALUES(?,?,?,?,?)",
                        (order_id, "planned", requirements.get("deadline"),
                         task.splitlines()[0][:200] if task else order_id, now()))
         return directory
 
     @staticmethod
-    def _create_files(directory, task, requirements):
-        directory.mkdir(parents=True)
+    def _create_files(directory, task, requirements, *, resume=False):
+        contents = {
+            "task.md": task,
+            "requirements.json": json.dumps(requirements, ensure_ascii=False),
+            "plan.md": "1. Проверить входной файл.\n2. Запустить утверждённое преобразование.\n"
+                       "3. Независимо сверить выход.\n4. Подготовить результат после проверки владельцем.\n",
+        }
+        if resume and directory.exists():
+            # Only adopt an uncommitted, still empty workspace of the same order.
+            for child in directory.iterdir():
+                if child.resolve() != child:
+                    raise OrderError("Недопустимая ссылка в рабочей папке")
+                if child.name in DIRECTORIES:
+                    if not child.is_dir() or any(child.iterdir()):
+                        raise OrderError("В рабочей папке есть несогласованные материалы")
+                elif child.name not in contents or not child.is_file() or child.read_text(encoding="utf8") != contents[child.name]:
+                    raise OrderError("Незавершённая рабочая папка требует сверки")
+        directory.mkdir(parents=True, exist_ok=resume)
         for name in DIRECTORIES:
-            (directory / name).mkdir()
-        (directory / "task.md").write_text(task, encoding="utf-8", newline="")
-        (directory / "requirements.json").write_text(json.dumps(requirements, ensure_ascii=False), encoding="utf-8")
-        (directory / "plan.md").write_text(
-            "1. Проверить входной файл.\n2. Запустить утверждённое преобразование.\n"
-            "3. Независимо сверить выход.\n4. Подготовить результат после проверки владельцем.\n", encoding="utf-8",
-        )
+            (directory / name).mkdir(exist_ok=resume)
+        for name, content in contents.items():
+            path = directory / name
+            if not resume or not path.exists():
+                path.write_text(content, encoding="utf-8", newline="" if name == "task.md" else None)
         return directory
 
     def run(self, order_id):

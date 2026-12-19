@@ -183,3 +183,237 @@ def test_material_sizes():
     assert len(materials("30")["transactions.csv"].splitlines())==54001
     directory=json.loads(materials("31")["directory.json"])
     assert sum(len(p["results"]) for p in directory["pages"])==80
+
+
+class SimulatedCrash(BaseException):
+    """An interruption that is not handled as an ordinary order error."""
+
+
+def recovery_run(root):
+    return SandboxRun(root, OFFERS["31"], ai=True, guest=object())
+
+
+def approved_recovery_fixture(run, revision):
+    oid = order_id("31", revision)
+    home = run.orders.workspace(oid)
+    output = home / "output/result.xlsx"
+    output.write_bytes(workbook("31", revision))
+    _, _, hashes = read_brief_snapshot(home / "task.md", home / "requirements.json")
+    run.orders.certify(oid, home / "qa/result.json", dict(
+        input_snapshot=True, status="qa_passed", file=output.name, sha256=digest(output),
+        inputs={"input/directory.json": digest(home / "input/directory.json")}, **hashes))
+    run.store.write("UPDATE orders SET status='qa_passed' WHERE id=?", (oid,))
+    task, = run.store.query("SELECT id FROM tasks WHERE kind='order' AND json_extract(payload,'$.order_id')=?", (oid,))
+    run.store.finish(task["id"], "done", "fixture QA")
+    run.market.change("qa_passed", revision=revision)
+
+
+def first_recovery_fixture(root):
+    run = recovery_run(root)
+    budget, days = TERMS["31"][:2]
+    asyncio.run(run.market.submit(Proposal("31", "Тест", "Согласование", budget, days), lambda: None))
+    run.market.decide()
+    with run.store.connection(immediate=True) as db:
+        run.market.exchange_message(db, "scope-confirmation", TERMS["31"][3])
+    assert run.negotiate(1, "Условия согласованы")
+    asyncio.run(run.step())
+    approved_recovery_fixture(run, 1)
+    return run
+
+
+def no_repeat_delivery(run, monkeypatch):
+    async def forbidden(*args, **kwargs):
+        pytest.fail("Повторная сдача при сохранённой квитанции")
+    monkeypatch.setattr(run.agency, "deliver_order", forbidden)
+
+
+def pause_quota(run):
+    from datetime import datetime, timedelta, timezone
+    run.store.update(ai_paused_until=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat())
+
+
+@pytest.mark.parametrize("boundary", ["receipt", "order_status"])
+def test_f02_resume_first_receipt(tmp_path, monkeypatch, boundary):
+    root = tmp_path / "recovery"
+    run = first_recovery_fixture(root)
+    if boundary == "receipt":
+        submit = run.market.submit_delivery
+
+        async def crash(*args, **kwargs):
+            assert await submit(*args, **kwargs) == "revision_requested"
+            raise SimulatedCrash
+
+        monkeypatch.setattr(run.market, "submit_delivery", crash)
+    else:
+        def crash(stage, *args, **kwargs):
+            assert stage == "revision_requested"
+            raise SimulatedCrash
+
+        monkeypatch.setattr(run.market, "change", crash)
+
+    with pytest.raises(SimulatedCrash):
+        asyncio.run(run.step())
+    assert run.market.state()["stage"] == "qa_passed"
+    assert run.store.query("SELECT verdict FROM sandbox_deliveries") == [{"verdict": "revision_requested"}]
+    if boundary == "order_status":
+        assert run.store.query("SELECT status FROM orders WHERE id='31'") == [{"status": "revision_required"}]
+    pause_quota(run)
+    for _ in range(2):
+        recovered = recovery_run(root)
+        no_repeat_delivery(recovered, monkeypatch)
+        asyncio.run(recovered.step())
+        assert recovered.market.state()["stage"] == "revision_requested"
+        assert recovered.store.query("SELECT status FROM orders WHERE id='31'") == [{"status": "revision_required"}]
+        assert recovered.store.query("SELECT count(*) n FROM sandbox_deliveries") == [{"n": 1}]
+        assert recovered.store.query("SELECT count(*) n FROM finance") == [{"n": 0}]
+
+
+@pytest.mark.parametrize("after_enqueue", [False, True])
+def test_f02_revision_queue_recovery(tmp_path, monkeypatch, after_enqueue):
+    root = tmp_path / "recovery"
+    run = first_recovery_fixture(root)
+    asyncio.run(run.step())
+    assert run.market.state()["stage"] == "revision_requested"
+    assert run.negotiate(2, "Правка согласована")
+    enqueue = run.agency.enqueue_order
+
+    def crash(oid):
+        if after_enqueue:
+            assert enqueue(oid)
+        raise SimulatedCrash
+
+    monkeypatch.setattr(run.agency, "enqueue_order", crash)
+    with pytest.raises(SimulatedCrash):
+        asyncio.run(run.step())
+    assert run.market.state()["stage"] == "revision_requested"
+    assert run.store.query("SELECT id,status FROM orders ORDER BY id") == [
+        {"id": "31", "status": "superseded"}, {"id": "31-r2", "status": "planned"}]
+    spec_path = run.orders.workspace("31-r2") / "requirements.json"
+    spec_bytes = spec_path.read_bytes()
+    prior = run.store.query("SELECT id FROM tasks WHERE kind='order' AND json_extract(payload,'$.order_id')='31-r2'")
+    assert len(prior) == int(after_enqueue)
+    pause_quota(run)
+    recovered = recovery_run(root)
+    asyncio.run(recovered.step())
+    assert recovered.market.state()["stage"] == "queued"
+    assert recovered.market.state()["revision"] == 2
+    task, = recovered.store.query("SELECT id FROM tasks WHERE kind='order' AND json_extract(payload,'$.order_id')='31-r2'")
+    if after_enqueue:
+        assert task == prior[0]
+    for _ in range(2):
+        recovered = recovery_run(root)
+        asyncio.run(recovered.step())
+        assert spec_path.read_bytes() == spec_bytes
+        assert recovered.store.query("SELECT id FROM tasks WHERE kind='order' AND json_extract(payload,'$.order_id')='31-r2'") == [task]
+        assert recovered.store.query("SELECT count(*) n FROM sandbox_agreements") == [{"n": 2}]
+        assert recovered.store.query("SELECT count(*) n FROM sandbox_deliveries") == [{"n": 1}]
+
+
+@pytest.mark.parametrize("boundary", ["income", "accepted"])
+def test_f02_final_receipt_and_finance_recovery(tmp_path, monkeypatch, boundary):
+    root = tmp_path / "recovery"
+    run = first_recovery_fixture(root)
+    asyncio.run(run.step())
+    assert run.negotiate(2, "Правка согласована")
+    asyncio.run(run.step())
+    approved_recovery_fixture(run, 2)
+    if boundary == "income":
+        record = run.store.record_finance
+
+        def crash(order, kind, amount, reference):
+            result = record(order, kind, amount, reference)
+            assert kind == "income"
+            raise SimulatedCrash
+
+        monkeypatch.setattr(run.store, "record_finance", crash)
+    else:
+        def crash(stage, *args, **kwargs):
+            assert stage == "accepted"
+            raise SimulatedCrash
+
+        monkeypatch.setattr(run.market, "change", crash)
+    with pytest.raises(SimulatedCrash):
+        asyncio.run(run.step())
+    assert run.market.state()["stage"] == "qa_passed"
+    assert run.store.query("SELECT verdict FROM sandbox_deliveries ORDER BY revision") == [
+        {"verdict": "revision_requested"}, {"verdict": "accepted"}]
+    assert len(run.store.query("SELECT id FROM finance")) == (1 if boundary == "income" else 2)
+    if boundary == "accepted":
+        assert run.store.query("SELECT status FROM orders WHERE id='31-r2'") == [{"status": "accepted"}]
+    pause_quota(run)
+    for _ in range(2):
+        recovered = recovery_run(root)
+        no_repeat_delivery(recovered, monkeypatch)
+        asyncio.run(recovered.step())
+        assert recovered.market.state()["stage"] == "accepted"
+        assert recovered.store.query("SELECT status FROM orders WHERE id='31-r2'") == [{"status": "accepted"}]
+        assert recovered.store.query("SELECT kind,amount_kopecks FROM finance ORDER BY id") == [
+            {"kind": "income", "amount_kopecks": TERMS["31"][0] * 100},
+            {"kind": "commission", "amount_kopecks": -TERMS["31"][0] * 10}]
+        assert recovered.store.query("SELECT count(*) n FROM finance_refs") == [{"n": 2}]
+        assert recovered.store.query("SELECT count(*) n FROM sandbox_deliveries") == [{"n": 2}]
+        assert recovered.store.query("SELECT count(*) n FROM tasks WHERE kind='order'") == [{"n": 2}]
+        assert recovered.store.query("SELECT free_connects FROM sandbox_wallet") == [{"free_connects": 2}]
+
+
+def test_f02_refuses_tampered_receipt_artifact(tmp_path, monkeypatch):
+    root = tmp_path / "recovery"
+    run = first_recovery_fixture(root)
+    assert asyncio.run(run.agency.deliver_order(run.market, "31", 1, approved=True)) == "revision_requested"
+    receipt, = run.store.query("SELECT name FROM sandbox_deliveries")
+    (root / "buyer" / receipt["name"]).write_bytes(b"tampered")
+    recovered = recovery_run(root)
+    no_repeat_delivery(recovered, monkeypatch)
+    with pytest.raises(OrderError, match="сохранённый файл"):
+        asyncio.run(recovered.step())
+    assert recovered.market.state()["stage"] == "qa_passed"
+    assert not recovered.store.query("SELECT * FROM finance")
+
+
+@pytest.mark.parametrize("tamper", [False, True])
+def test_f02_resume_uncommitted_revision_workspace(tmp_path, monkeypatch, tamper):
+    root = tmp_path / "recovery"
+    run = first_recovery_fixture(root)
+    asyncio.run(run.step())
+    assert run.negotiate(2, "Правка согласована")
+    create_files = run.orders._create_files
+
+    def crash(*args, **kwargs):
+        create_files(*args, **kwargs)
+        raise SimulatedCrash
+
+    monkeypatch.setattr(run.orders, "_create_files", crash)
+    with pytest.raises(SimulatedCrash):
+        asyncio.run(run.step())
+    revision = run.orders.workspace("31-r2")
+    before = (revision / "requirements.json").read_bytes()
+    assert run.store.query("SELECT id,status FROM orders") == [{"id": "31", "status": "revision_required"}]
+    assert revision.is_dir()
+    pause_quota(run)
+    recovered = recovery_run(root)
+    if tamper:
+        (revision/"input"/"unexpected.csv").write_text("leave me alone", encoding="utf8")
+        with pytest.raises(OrderError, match="несогласованные материалы"):
+            asyncio.run(recovered.step())
+        assert (revision/"input"/"unexpected.csv").read_text("utf8") == "leave me alone"
+        assert not recovered.store.query("SELECT id FROM orders WHERE id='31-r2'")
+    else:
+        asyncio.run(recovered.step())
+        assert recovered.market.state()["stage"] == "queued"
+        assert (revision / "requirements.json").read_bytes() == before
+        assert recovered.store.query("SELECT count(*) n FROM tasks WHERE kind='order'") == [{"n": 2}]
+        assert recovered.store.query("SELECT status FROM orders WHERE id='31'") == [{"status": "superseded"}]
+
+
+def test_f02_marketplace_recovers_receipt_during_quota_pause(tmp_path, monkeypatch):
+    root = tmp_path / "recovery"
+    run = first_recovery_fixture(root)
+    assert asyncio.run(run.agency.deliver_order(run.market, "31", 1, approved=True)) == "revision_requested"
+    run.store.write("UPDATE orders SET status='revision_required' WHERE id='31'")
+    pause_quota(run)
+    recovered = SandboxRun.marketplace(root, ["31"], guest=object())
+    no_repeat_delivery(recovered, monkeypatch)
+    result = asyncio.run(recovered.run_market(steps=2, wait_quota=False))
+    assert result["waiting_quota"] and result["buyers"] == {"31": "revision_requested"}
+    assert recovered.store.query("SELECT count(*) n FROM sandbox_deliveries") == [{"n": 1}]
+    assert recovered.store.query("SELECT count(*) n FROM finance") == [{"n": 0}]
