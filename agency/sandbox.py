@@ -620,13 +620,13 @@ class SandboxRun:
             return {r["case_id"]: r["stage"] for r in db.query("SELECT case_id,stage FROM sandbox_session")}
         def blocked():
             cfg = db.settings()
-            return agency.stopped() or any(cfg[k] for k in ("paused", "halted", "draining")) or cfg["ai_paused_until"] > now()
+            return agency.stopped() or any(cfg[k] for k in ("paused", "halted", "draining"))
+        def quota_paused():
+            return db.settings()["ai_paused_until"] > now()
         waiting = False
         while steps > 0:
             before = states()
             if all(v in TERMINAL for v in before.values()):
-                break
-            if wait_quota and not await self.wait_for_quota():
                 break
             if blocked():
                 break
@@ -634,7 +634,7 @@ class SandboxRun:
             if "waiting_connects" in before.values() and self.market.free_connects():
                 db.write("UPDATE sandbox_session SET stage='analyzing' WHERE stage='waiting_connects'")
                 continue
-            if "published" in before.values():
+            if "published" in before.values() and not quota_paused():
                 with self.orders.role("Scout", "marketplace"):
                     await agency.scan()
                 if not agency._available_jobs():
@@ -643,7 +643,7 @@ class SandboxRun:
                 with self.orders.role("CEO", "marketplace"):
                     agency.schedule_analysis()
                 db.write("UPDATE sandbox_session SET stage='analyzing' WHERE stage='published'")
-            elif db.query("SELECT 1 FROM tasks WHERE kind='analyze' AND state IN ('pending','running','held')"):
+            elif not quota_paused() and db.query("SELECT 1 FROM tasks WHERE kind='analyze' AND state IN ('pending','running','held')"):
                 with self.orders.role("Analyst", "marketplace"):
                     progressed = await agency.process_one({"analyze"})
                 if db.settings()["ai_paused_until"] > now():
@@ -682,7 +682,7 @@ class SandboxRun:
                 if not blocked() and not self.market.free_connects():
                     db.write("""UPDATE sandbox_session SET stage='waiting_connects'
                                 WHERE stage='analyzing' AND case_id IN (SELECT project_id FROM offers WHERE status='draft')""")
-                if not blocked():
+                if not blocked() and not quota_paused():
                     db.write("""UPDATE sandbox_session SET stage='analysis_blocked' WHERE stage='analyzing'
                                 AND NOT EXISTS(SELECT 1 FROM offers o WHERE o.platform='sandbox'
                                 AND o.project_id=sandbox_session.case_id AND o.status IN ('sending','unknown','draft','sent'))""")
@@ -690,9 +690,14 @@ class SandboxRun:
             after = states()
             if on_progress:
                 await on_progress(after)
-            if db.settings()["ai_paused_until"] > now():
-                steps += 1
-                continue
+            if quota_paused():
+                if before != after:
+                    steps += 1
+                    continue
+                if wait_quota and await self.wait_for_quota():
+                    steps += 1
+                    continue
+                break
             if before == after:
                 break
         return {"buyers": states(), "free_connects": self.market.free_connects(),
@@ -939,11 +944,14 @@ class SandboxRun:
     async def step(self):
         state = self.market.state()
         stage, revision, scenario = state["stage"], state["revision"], self.case.scenario
-        if stage in TERMINAL or self.agency.stopped() or self.store.settings()["halted"]:
+        cfg = self.store.settings()
+        if (stage in TERMINAL or self.agency.stopped() or cfg["halted"] or cfg["draining"]
+                or (cfg["paused"] and stage != "offer_uncertain")):
             return
-        if self.ai and self.store.settings()["ai_paused_until"] > now():
-            return
+        quota_paused = self.ai and cfg["ai_paused_until"] > now()
         if stage == "published":
+            if quota_paused:
+                return
             with self.orders.role("Scout", self.case.id):
                 if scenario == "incomplete":
                     await self.agency.scan()
@@ -962,7 +970,7 @@ class SandboxRun:
                     self.store.update(paused=False)
                 self.market.change("proposal_received", "Получение отклика подтверждено после восстановления")
                 return
-            if stage == "offer_uncertain":
+            if stage == "offer_uncertain" or quota_paused:
                 return
             if scenario == "quota" and not self.ai and not self.store.query("SELECT 1 FROM events WHERE label='quota_pause'"):
                 self.agency.codex = QuotaPressure()
@@ -995,6 +1003,9 @@ class SandboxRun:
         elif stage in {"revision_clarification", "awaiting_sample", "awaiting_review", "negotiating", "awarded", "revision_requested"}:
             if stage in {"revision_requested", "revision_clarification"}:
                 revision += 1
+            if quota_paused and not self.store.query(
+                    "SELECT 1 FROM sandbox_agreements WHERE case_id=? AND revision=?", (self.case.id, revision)):
+                return
             with self.orders.role("Negotiator", self.case.id):
                 try:
                     if self.ai and self.case.id in OFFERS:
@@ -1075,18 +1086,19 @@ class SandboxRun:
             old = self.market.state()["stage"]
             if old in TERMINAL or self.agency.stopped() or self.store.settings()["halted"]:
                 break
-            if self.ai and wait_quota and not await self.wait_for_quota():
-                break
-            if self.ai and self.store.settings()["ai_paused_until"] > now():
-                break
             steps -= 1
             await self.step()
             current = self.status()
             if on_progress and current["stage"] != old:
                 await on_progress(current)
-            if self.ai and self.store.settings()["ai_paused_until"] > now() and wait_quota:
-                steps += 1
-                continue
+            if self.ai and self.store.settings()["ai_paused_until"] > now():
+                if current["stage"] != old and current["stage"] not in TERMINAL:
+                    steps += 1
+                    continue
+                if current["stage"] not in TERMINAL and wait_quota and await self.wait_for_quota():
+                    steps += 1
+                    continue
+                break
             if current["stage"] == "waiting_quota" or current["stage"] == old:
                 break
         return self.status()

@@ -325,21 +325,37 @@ class Agency:
         settings = self.store.settings()
         if self.stopped() or settings["halted"] or settings["paused"] or self.store.control_paused("role", "CEO"):
             return False
-        if settings["ai_paused_until"] > now():
-            return False
         kinds = (["analyze"] if self._available_jobs() else []) + (["order"] if self.orders else [])
+
+        def local_task(task):
+            if task["kind"] != "order":
+                return False
+            try:
+                return not (self.intelligent and self.orders.uses_intelligence(task["payload"]["order_id"]))
+            except (RuntimeError, OSError, ValueError, KeyError):
+                # Let the normal executor reject an invalid order instead of blocking the queue.
+                return True
+
         task = self.store.take([kind for kind in kinds if only is None or kind in only],
-                               key_prefix=self.live.key_prefix if self.live else None, order_id=order_id)
+                               key_prefix=self.live.key_prefix if self.live else None, order_id=order_id,
+                               eligible=local_task if settings["ai_paused_until"] > now() else None)
         if not task:
             return False
         try:
             if task["kind"] == "order":
                 order_id = task["payload"]["order_id"]
                 async with self._order_lock(order_id):
+                    settings = self.store.settings()
+                    if self.stopped() or settings["halted"] or settings["paused"] or self.store.control_paused("role", "CEO"):
+                        self.store.finish(task["id"], "pending", "Выполнение приостановлено")
+                        return False
                     if self.store.query("SELECT 1 FROM orders WHERE id=? AND status IN ('superseded','revision_required')", (order_id,)):
                         self.store.finish(task["id"], "cancelled", "Версия заказа заменена")
                         return True
                     if self.intelligent and self.orders.uses_intelligence(order_id):
+                        if self.store.settings()["ai_paused_until"] > now():
+                            self.store.finish(task["id"], "pending", "Ожидание доступности Codex")
+                            return True
                         result = await self.intelligent.run(order_id)
                     else:
                         if any(self.store.control_paused("role", role) for role in self.orders.required_roles(order_id)):

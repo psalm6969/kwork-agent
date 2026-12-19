@@ -513,3 +513,54 @@ def test_qa_reviews_only_executed_program():
     assert "commentary" not in observed and "incomplete structured data" not in observed
     with pytest.raises(ValueError):
         implementation_evidence(source.replace("int","str"),digest)
+
+
+def test_mixed_queue_executes_local_order_during_codex_pause(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from agency.engine import Agency
+    from agency.orders import OrderExecutor
+    from agency.store import Store
+
+    clock = virtual_quota_clock(monkeypatch)
+    store = Store(tmp_path / "state.sqlite3", simulation=True)
+    orders = OrderExecutor(tmp_path / "orders", store)
+    calls = []
+
+    async def execute(oid):
+        calls.append(oid)
+        if len(calls) == 1:
+            raise CodexLimitError("quota unavailable", launched=False)
+        return orders.result(oid, "qa_passed", None, None, "fixture")
+
+    agency = Agency(store, [], orders=orders, intelligent=SimpleNamespace(run=execute),
+                    stop_file=tmp_path / "stop.flag", external_writes=False)
+    orders.create("ai-first", "fixture", {"kind": "intelligent"})
+    local = orders.create("local", "CSV summary", {"kind": "sales_summary", "source": "input.csv",
+                         "deadline": (clock.point + timedelta(minutes=30)).isoformat()})
+    (local / "input" / "input.csv").write_text("category,amount\nA,12.50\nA,2.50\n", encoding="utf8")
+    for oid in ("ai-first", "local"):
+        assert agency.enqueue_order(oid)
+    # Simulate an unavailable provider while retaining a ready AI job ahead of the local job.
+    store.update(ai_paused_until=(clock.point + timedelta(hours=2)).isoformat())
+    store.update(paused=True)
+    assert not asyncio.run(agency.process_one())
+    store.update(paused=False)
+    agency.stop_file.touch()
+    assert not asyncio.run(agency.process_one())
+    agency.stop_file.unlink()
+    assert asyncio.run(agency.process_batch())
+    assert calls == []
+    assert store.query("SELECT state,attempts FROM tasks ORDER BY id") == [
+        {"state": "pending", "attempts": 0}, {"state": "done", "attempts": 1}]
+    assert store.query("SELECT status FROM orders WHERE id='local'") == [{"status": "qa_passed"}]
+    assert "1500" in (local / "output" / "summary.csv").read_text("utf8")
+    assert not asyncio.run(agency.process_one())
+    clock.point += timedelta(hours=2)
+    assert asyncio.run(agency.process_one())
+    assert calls == ["ai-first"]
+    assert store.query("SELECT state FROM tasks ORDER BY id") == [{"state": "pending"}, {"state": "done"}]
+    clock.point += timedelta(minutes=11)
+    assert asyncio.run(agency.process_one())
+    assert calls == ["ai-first", "ai-first"]
+    assert store.query("SELECT state,attempts FROM tasks ORDER BY id") == [
+        {"state": "done", "attempts": 2}, {"state": "done", "attempts": 1}]

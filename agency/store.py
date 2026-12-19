@@ -756,7 +756,7 @@ class Store:
         return self.write("""INSERT OR IGNORE INTO tasks(kind,task_key,payload,priority,available_at,created_at)
                       VALUES(?,?,?,?,?,?)""", (kind, key, json.dumps(payload, ensure_ascii=False), priority, now(), now()))
 
-    def take(self, kinds=None, *, key_prefix=None, order_id=None):
+    def take(self, kinds=None, *, key_prefix=None, order_id=None, eligible=None):
         with self.connection(immediate=True) as db:
             query = """SELECT * FROM tasks WHERE state='pending' AND available_at<=?
                 AND NOT EXISTS(SELECT 1 FROM operator_controls WHERE scope='queue' AND name=tasks.kind AND paused=1)"""
@@ -772,11 +772,14 @@ class Store:
             if key_prefix:
                 query += " AND substr(task_key,1,?)=?"
                 args.extend((len(key_prefix), key_prefix))
-            row = db.execute(query + " ORDER BY priority,id LIMIT 1", args).fetchone()
-            if row is None:
-                return None
-            db.execute("UPDATE tasks SET state='running', attempts=attempts+1 WHERE id=?", (row["id"],))
-            return dict(row, payload=json.loads(row["payload"]))
+            query += " ORDER BY priority,id" + (" LIMIT 1" if eligible is None else "")
+            for row in db.execute(query, args):
+                task = dict(row, payload=json.loads(row["payload"]))
+                if eligible is not None and not eligible(task):
+                    continue
+                db.execute("UPDATE tasks SET state='running', attempts=attempts+1 WHERE id=?", (row["id"],))
+                return task
+            return None
 
     def finish(self, task_id, state, message, available_at=None):
         with self.connection(immediate=True) as db:
