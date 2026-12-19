@@ -228,3 +228,49 @@ def test_delivery_acceptance_requires_unique_evidence_and_recovery(tmp_path, mon
             bridge.actions.begin(duplicate, lambda: True)
         assert len(attempts) == 1
     asyncio.run(check())
+
+
+def test_delivery_chromium_bound_receipt(tmp_path, monkeypatch):
+    from pathlib import Path
+    import pytest
+    from playwright.sync_api import sync_playwright
+    from agency import kwork_exchange
+    from agency.kwork import Kwork
+    from agency.platform import order_revision
+    from agency.orders import digest
+    from stage0_kwork_read import open_page
+
+    with sync_playwright() as pw:
+        if not Path(pw.chromium.executable_path).is_file():
+            pytest.skip("Requires local Chromium")
+    file = tmp_path / "result.csv"
+    file.write_bytes(b"verified")
+    checksum = digest(file)
+    ref = MarketplaceRef("52", "/track?id=52", "test")
+    html = """<main data-order-id="52" data-order-state="active" data-order-revision="r1">
+    <p data-order-brief>CSV</p><form><input type="file"><button type="button">Сдать заказ</button></form>
+    <script>
+    document.querySelector("button").onclick = async () => {
+      const file = document.querySelector("input").files[0];
+      const hash = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+      const receipt = document.createElement("p");
+      receipt.dataset.transferId = "t1";
+      receipt.dataset.transferState = "submitted";
+      receipt.dataset.fileName = file.name;
+      receipt.dataset.fileSha256 = Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2,"0")).join("");
+      receipt.textContent = "Заказ отправлен на проверку";
+      document.querySelector("main").append(receipt);
+    };
+    </script></main>"""
+
+    def local(page, path):
+        page.context.route("**/*", lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html))
+        open_page(page, path)
+
+    monkeypatch.setattr(kwork_exchange, "open_page", local)
+    adapter = Kwork(tmp_path, browser="chromium", permit=lambda op: True)
+    phases = []
+    result = asyncio.run(adapter.deliver_order_file(ref, file, phases.append,
+                         expected_revision=order_revision("CSV", (), "r1"), expected_sha256=checksum))
+    assert [p["phase"] for p in phases] == ["upload_attempt", "submit_attempt"]
+    assert result.state == "confirmed" and result.transfer.sha256 == checksum and result.transfer.key == "t1"
