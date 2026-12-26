@@ -1,6 +1,7 @@
 """Technical orders routed through the existing DAG and certified delivery."""
 import hashlib
 import json
+import re
 from uuid import uuid4
 
 from .codex import Codex, CodexLimitError, object_schema
@@ -65,6 +66,12 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
     captured = {}
     runtime = worker.project_runtime
     instruction = INSTRUCTION
+    universal = getattr(worker, "universal", False)
+    if universal:
+        from .project_container import ContainerProject, IMAGE
+        if (not db.simulation or type(runtime) is not ContainerProject or not runtime.wsl
+                or runtime.image != IMAGE or not isinstance(worker.model, Codex)):
+            raise OrderError("Universal trials require isolated Docker and simulation")
     if web:
         from .project_container import ContainerProject, IMAGE
         if type(runtime) is not ContainerProject or runtime.image != IMAGE or not runtime.wsl or checks:
@@ -82,18 +89,28 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
             if any(tree.get(n)!=t for n,t in original.items()):
                 raise OrderError("Pilot assets changed")
             instruction += " Extend the prior version, retaining existing functionality."
+    elif universal and spec.get("greenfield") is True:
+        from .project_runtime import safe
+        entry = re.search(r"\b(?:python3?|node)\s+([\w./-]+\.(?:py|js))\b", brief)
+        if not entry:
+            raise OrderError("New CLI project needs an agreed entry point for black-box QA")
+        original = {safe(entry[1]): ""}
+        tree = {}
+        contract = project_qa.derive(brief, original, node=True)
     else:
         name = spec.get("source", "project.zip")
         source = orders.confined(directory / "input" / name, directory / "input")
         archive = inputs.capture(source)
         captured["input/" + name] = archive.checksum
         original = tree = unpack(archive.data)
-        if not any(path.endswith(".py") for path in tree):
+        if not any(path.endswith((".py", ".js") if universal else ".py") for path in tree):
             raise OrderError("No Python entry point for independent project QA")
-        contract = project_qa.derive(brief, original)
+        contract = project_qa.derive(brief, original, node=universal)
     if runtime is None:
         runtime = worker.project_runtime = await drain_thread(lambda: ProjectPython(fuel=18_000_000_000))
-    version = fingerprint_of(["project-v1", hashes, captured if web else archive.checksum, runtime.tools, instruction])
+    version = fingerprint_of(["project-v1", hashes, captured if web or universal else archive.checksum, runtime.tools, instruction])
+    if universal:
+        version = fingerprint_of(["universal-v1", version, worker.public_topics.get(oid)])
     stop = db.path.parent / "stop.flag"
 
     def guard():
@@ -127,7 +144,10 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         await quota_guard()
         if web:
             return await worker.ask("simple", web_qa.PROMPT, {"brief":brief}, web_qa.PLAN)
-        return await worker.ask("simple", project_qa.INSTRUCTION, {"brief": brief, "source": original,
+        qa_instruction = project_qa.INSTRUCTION
+        if universal:
+            qa_instruction = qa_instruction.replace("existing Python CLI file", "listed Python or Node CLI file")
+        return await worker.ask("simple", qa_instruction, {"brief": brief, "source": original,
                                 "derived": contract}, project_qa.PLAN)
 
     criteria = []
@@ -138,7 +158,7 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         if web:
             checks = review["criteria"]["cases"]
         else:
-            checks = project_qa.compile_plan(review["criteria"], original)
+            checks = project_qa.compile_plan(review["criteria"], original, node=universal)
             checks = project_qa.check_coverage(checks, contract)
         criteria = [c["criterion"] for c in review["criteria"]["cases"]]
     else:
@@ -151,6 +171,11 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
 
     async def develop(ctx):
         await quota_guard()
+        if universal:
+            from .universal import develop as orchestrate
+            return await orchestrate(worker, key, brief, tree,
+                {"last":feedback,"selectors":payload.get("selectors",[]),"instructions":instruction},
+                guard, public_topic=worker.public_topics.get(oid))
         return await worker.task(oid, "Developer", turn, "Edit project", payload,
                                  lambda: worker.ask("execution", instruction, {**payload, "plan": ctx["plan"]}, PATCH),
                                  fingerprint=version, model_task="execution")

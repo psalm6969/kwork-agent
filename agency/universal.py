@@ -85,12 +85,14 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
     sources = {}
     if public_topic:
         async def search(_):
-            hits = await guarded(discover(model, public_topic), guard)
+            return await guarded(discover(model, public_topic), guard)
+        hits = await once("search",search,"Research")
+        async def verify(_):
             evidence = await drain_thread(verify_hits, hits["sources"], guard)
             if not evidence:
                 raise CodexError("No independently matched quotations")
             return evidence
-        sources = await once("search",search,"Research")
+        sources = await once("verify",verify,"Research")
 
     context = {"brief":brief,"tools":runtime.tools,"files":public_tree(tree),
                "feedback":feedback,"public_evidence":sources}
@@ -103,11 +105,11 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
             return lead
 
         async def plan_step(_):
-            result = await (await supervisor()).ask({**context,"tiers":dict(enumerate(TIERS)),
+            result = await guarded((await supervisor()).ask({**context,"tiers":dict(enumerate(TIERS)),
                 "skills":SKILLS,"task":"Set acceptance criteria and select technologies. Work alone "
                 "(workers=[]) unless splitting is useful. Otherwise assign non-overlapping exact file paths, "
                 "zero-based dependency indices, specialty, lowest sufficient tier index and complexity rationale. "
-                "Use tiers 5-6 only for exceptional engineering complexity. Max 8 workers."}, PLAN)
+                "Use tiers 5-6 only for exceptional engineering complexity. Max 8 workers."}, PLAN), guard)
             validate_plan(result)
             return result
 
@@ -122,11 +124,11 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
             for step in range(8):
                 async def propose(_):
                     session = await session_factory()
-                    action = await session.ask({**context,"files":public_tree(current),"plan":plan,
+                    action = await guarded(session.ask({**context,"files":public_tree(current),"plan":plan,
                         "assignment":job,"skills":skills,"previous":history[-2:],
                         "task":"Implement and test. Return complete edits and up to 3 argv commands "
                         "with stdin. Optional cases run local browser assertions. Only assigned paths "
-                        "for workers. Empty edits allowed. finish=true includes reproducible final tests."}, ACTION)
+                        "for workers. Empty edits allowed. finish=true includes reproducible final tests."}, ACTION),guard)
                     if label != "lead" and any(e["path"] not in job["paths"] for e in action["edits"]):
                         raise CodexError("Write outside assignment")
                     return action
@@ -153,6 +155,12 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
         remaining = min((100-v["used_percent"] for v in quota.get("quota",{}).values()),default=0)
         slots = asyncio.Semaphore(1 if remaining < 10 else model.concurrency)
 
+        ancestors = {}
+        for i in order:
+            ancestors[i] = set(jobs[i]["depends"])
+            for parent in jobs[i]["depends"]:
+                ancestors[i].update(ancestors[parent])
+
         def specialist(i):
             job = jobs[i]
             async def work(inputs):
@@ -167,7 +175,7 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                     inherited = [e for part in inputs.values() for e in part["edits"]]
                     base = edit(tree,inherited) if inherited else tree
                     return await loop(str(i),base,job,acquire,base)
-            return Node(str(i),"Developer",work,tuple(map(str,job["depends"])),context=job)
+            return Node(str(i),"Developer",work,tuple(map(str,sorted(ancestors[i]))),context=job)
 
         parts = await dag.execute(root+"/workers",[specialist(i) for i in order]) if jobs else {}
         merged = [e for i in order for e in parts[str(i)]["edits"]]

@@ -15,6 +15,7 @@ def capabilities(agency):
     from .wasm import PythonGuest, RELEASE, MAX_INPUT, MAX_OUTPUT
     wasi = isinstance(guest, PythonGuest)
     return {
+        "Universal Developer": "Только технические испытания в симуляции. Не обещать заказчику автономный поиск или произвольный стек.",
         "подтверждено": ["CSV, JSON, проверка таблиц Excel средствами Python",
                          "многофайловые Python-проекты, тесты и правки в изоляции"],
         "поиск": "HTTPS по разрешённому каталогу, таблицы и JSON-LD" if getattr(agency,"research_seeds",()) else "Поиск юрлиц по GLEIF (LEI). Не подтверждает ИНН, услуги и данные ЕГРЮЛ.",

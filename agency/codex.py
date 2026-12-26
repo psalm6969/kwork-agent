@@ -390,6 +390,7 @@ class Codex:
                 raise CodexError("Codex не вернул структурированный результат")
             usage = {}
             searches = []
+            urls = set()
             for line in stdout.splitlines():
                 try:
                     event = json.loads(line)
@@ -398,8 +399,11 @@ class Codex:
                 if event.get("type") == "turn.completed":
                     usage = event.get("usage", {})
                 item = event.get("item") or {}
-                if event.get("type") == "item.completed" and item.get("type") == "web_search":
+                if (event.get("type") == "item.completed" and item.get("type") == "web_search"
+                        and item.get("query") and item.get("results")):
                     searches.append(item.get("query"))
+                    urls.update(hit["url"] for hit in item["results"] if isinstance(hit,dict)
+                                and isinstance(hit.get("url"), str))
             if search and not searches:
                 if trace:
                     trace(state="failed")
@@ -416,6 +420,7 @@ class Codex:
                 raise CodexError("Схема результата Codex не совпадает")
             if search:
                 data["searches"] = searches
+                data["sources"] = [s for s in data["sources"] if s["url"] in urls]
             if trace:
                 trace(result=json.dumps(data, ensure_ascii=False), usage=json.dumps(usage), state="done")
             return CodexResult(data, model, effort, elapsed, usage)

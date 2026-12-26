@@ -136,7 +136,11 @@ class ToolLibrary:
 
 class IntelligentOrders:
     def __init__(self, orders, model, verify, library, *, guest=None, research=None, local_dry_run=False, semi_auto=False, full_auto=False,
-                 project_checks=None, project_runtime=None):
+                 project_checks=None, project_runtime=None, universal=False, public_topics=None):
+        if universal and not orders.store.simulation:
+            raise OrderError("Universal execution requires independent provider acceptance")
+        self.universal = universal
+        self.public_topics = dict(public_topics or {})
         self.project_checks = project_checks or {}
         self.project_runtime = project_runtime
         if not orders.store or not (orders.store.simulation or local_dry_run or semi_auto or full_auto):

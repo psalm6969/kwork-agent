@@ -28,20 +28,22 @@ def customer_examples(text, files, entry, keys):
         return []
     examples = []
     # Explicit invocations with JSON output, including positional arguments.
-    command = rf"python(?:3)?\s+{re.escape(entry)}((?:\s+[\w./=-]+)*?)\s*(?:->|=>|→|gives|да[её]т)\s*(\{{[^{{}}]*\}})"
+    exe = "node" if entry.endswith(".js") else "python"
+    interpreter = "node" if exe == "node" else "python(?:3)?"
+    command = rf"{interpreter}\s+{re.escape(entry)}((?:\s+[\w./=-]+)*?)\s*(?:->|=>|→|gives|да[её]т)\s*(\{{[^{{}}]*\}})"
     for args, answer in re.findall(command, text, re.I):
-        examples.append((["python", entry, *args.split()], "", strict_json(answer)))
+        examples.append(([exe, entry, *args.split()], "", strict_json(answer)))
     if not re.search(r"--from\b", text) or not re.search(r"--to\b", text):
         return examples
     ranges = r"(?<![\w.])(-?\d+)\s*(?:to|до|по|[–—-]|\.\.)\s*(-?\d+)\s*(?:gives|да[её]т|->|=>|→|=)\s*(-?\d+)(?!\w|[.,]\d)"
     for start, end, result in re.findall(ranges, text, re.I):
         if len(keys) != 1:
             raise OrderError("Ambiguous JSON key for customer range example")
-        examples.append((["python", entry, "--from", start, "--to", end], "", {keys[0]: int(result)}))
+        examples.append(([exe, entry, "--from", start, "--to", end], "", {keys[0]: int(result)}))
     return examples
 
 
-def derive(brief, files):
+def derive(brief, files, *, node=False):
     """Extract fixed-file, JSON and HTTP constraints without inferring missing behavior."""
     text = " ".join(brief.split())
     protected = []
@@ -65,6 +67,8 @@ def derive(brief, files):
             probes.append((["python", cli[1], f"{routes[0]}?{name}={int(cap)+1}"], "",
                            dict(status=int(failure[1]), mime="application/json", body=json.loads(failure[2]))))
     entry = re.search(r"\bpython(?:3)?\s+([\w./-]+\.py)\b", text)
+    if node and not entry:
+        entry = re.search(r"\bnode\s+([\w./-]+\.js)\b", text)
     return {"protected": sorted(protected), "json_keys": keys, "endpoint": routes[0] if routes else None,
             "routes": routes, "flags": flags,
             "examples": customer_examples(text, files, entry[1] if entry else None, keys),
@@ -158,7 +162,7 @@ def check_coverage(checks, contract):
     return checks
 
 
-def compile_plan(plan, files):
+def compile_plan(plan, files, *, node=False):
     cases = plan["cases"]
     if not isinstance(cases, list) or not isinstance(plan["uncertainties"], list):
         raise OrderError("Malformed acceptance plan")
@@ -167,14 +171,14 @@ def compile_plan(plan, files):
     checks, seen = [], set()
     for case in cases:
         name, args, stdin = case["entry"], case["arguments"], case["stdin"]
-        if (not case["criterion"].strip() or name not in files or not name.endswith(".py")
+        if (not case["criterion"].strip() or name not in files or not name.endswith((".py",".js") if node else ".py")
                 or not isinstance(args, list) or not all(isinstance(a, str) and "\0" not in a for a in args)
                 or len(args) > 16 or len(json.dumps(args)) > 3000 or len(stdin.encode()) > 64000
                 or (name, tuple(args), stdin) in seen):
             raise OrderError("Invalid QA vector")
         seen.add((name, tuple(args), stdin))
         expected = strict_json(case["expected_json"])
-        checks.append((["python", name, *args], stdin, expected))
+        checks.append((["node" if name.endswith(".js") else "python", name, *args], stdin, expected))
     return checks
 
 

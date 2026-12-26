@@ -32,6 +32,10 @@ def verify_hits(hits, guard):
             if not self.hidden:
                 chunks.append(data)
     reader = PublicResearch({urlsplit(row["url"]).hostname for row in hits[:3]})
+    def stopped():
+        guard()
+        return False
+    reader.stopped = stopped
     found = {}
     for row in hits[:3]:
         guard()
