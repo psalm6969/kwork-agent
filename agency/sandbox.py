@@ -23,7 +23,7 @@ from .platform import PlatformError, Project, ProjectPage, Submission
 from .scout import published_at
 from .sandbox_commercial import OFFERS, TERMS, IMAGE, materials, order_id as revision_id
 from .sandbox_cases import BY_ID, CASES, build_input, requirements
-from .sandbox_public import PublicCase, public_batch, buyer_review, public_order_id
+from .sandbox_public import PublicCase, public_batch, buyer_review, public_order_id, amendment
 from .sandbox_trials import ATTACHMENTS, TRIALS, requirements as trial_requirements
 from .store import Store, now
 
@@ -94,8 +94,9 @@ class SandboxMarketplace:
                       if self.public else TERMS.get(case.id))
         if self.public and case.pilot:
             time_limit = f" в течение {case.pilot_hours} ч." if case.pilot_hours else ""
+            waiting = "Время ожидания ответа исключено из срока." if case.exclude_wait else "Ожидание не продлевает общий срок."
             self.terms = (*self.terms[:3],case.scope+"\nДо полной работы требуется согласовать пилот"+
-                          time_limit+": "+case.pilot+". Ожидание не продлевает общий срок.")
+                          time_limit+": "+case.pilot+". "+waiting)
         self.page_size = max(1, page_size)
         self.clients = {}
         with store.connection() as db:
@@ -200,11 +201,11 @@ class SandboxMarketplace:
         self.store.write("INSERT INTO messages(order_id,direction,body,created_at) VALUES(?,?,?,?)",
                          (self.case.id, direction, text, now()))
 
-    def exchange_message(self, db, key, body, direction="inbound"):
+    def exchange_message(self, db, key, body, direction="inbound", *, created_at=None):
         key = f"{self.case.id}/{key}"
         if not db.execute("SELECT 1 FROM sandbox_dialog WHERE event_key=?", (key,)).fetchone():
             row = db.execute("INSERT INTO messages(order_id,direction,body,created_at) VALUES(?,?,?,?)",
-                             (self.case.id, direction, body, now()))
+                             (self.case.id, direction, body, created_at or now()))
             db.execute("INSERT INTO sandbox_dialog VALUES(?,?)", (key, row.lastrowid))
 
     @staticmethod
@@ -410,7 +411,13 @@ class SandboxMarketplace:
                                                       ("accepted","customer_rejected","revision_requested"))):
                 raise OrderError("Неподтверждённая квитанция независимой приёмки")
             verdict = receipt["verdict"]
+            if "amendment" in receipt:
+                if verdict not in ("approved","revision_requested"):
+                    raise OrderError("Изменения не относятся к следующему этапу")
+                amendment(receipt["amendment"])
             if verdict=="revision_requested":
+                if self.case.revision_limit is not None and revision>self.case.revision_limit:
+                    raise OrderError("Дополнительный цикл правок не согласован")
                 from .privacy import has_credentials
                 changes = receipt.get("changes")
                 if not isinstance(changes,str) or not changes.strip() or len(changes)>1500 or has_credentials(changes):
@@ -439,12 +446,15 @@ class SandboxMarketplace:
             raise OrderError("Материалы изменились за время независимой проверки")
         with self.store.connection(immediate=True) as db:
             db.execute("INSERT INTO sandbox_deliveries VALUES(?,?,?,?,?)", (self.case.id, revision, destination.name, checksum, verdict))
+            if self.public and "amendment" in receipt:
+                self.exchange_message(db,f"change-{revision+1}",json.dumps(receipt["amendment"],ensure_ascii=False,sort_keys=True))
             self.exchange_message(db, f"buyer-delivery-{revision}",
                                   changes if self.public and verdict=="revision_requested" else
                                   TERMS[self.case.id][4] if self.case.id in TERMS and verdict == "revision_requested"
                                   else "Дополните отчёт новым поставщиком и пересчитайте результат." if verdict == "revision_requested"
                                   else "Пилот согласован. Продолжайте по исходному ТЗ." if verdict=="approved"
-                                  else "Результат принят." if verdict == "accepted" else "Результат отклонён по критериям покупателя.")
+                                  else "Результат принят." if verdict == "accepted" else "Результат отклонён по критериям покупателя.",
+                                  created_at=receipt.get("_received_at") if self.public else None)
         return verdict
 
 
@@ -979,6 +989,72 @@ class SandboxRun:
             if recorded != [{"order_id": self.case.id, "kind": kind, "amount_kopecks": value}]:
                 raise OrderError("Финансовая запись не соответствует квитанции")
 
+    def public_event(self,event):
+        rows=self.store.query("""SELECT m.body,m.created_at FROM sandbox_dialog d JOIN messages m ON m.id=d.message_id
+            WHERE d.event_key=? AND m.order_id=?""",(self.case.id+"/"+event,self.case.id))
+        return rows[0] if rows else None
+
+    async def agree_change(self,revision):
+        from .dag import Node
+        change=self.public_event(f"change-{revision}")
+        if not change or self.public_event(f"confirmed-{revision}"):
+            return True
+        proposal=amendment(json.loads(change["body"]))
+        if proposal.get("target_rows",self.case.pilot_rows or 0)<(self.case.pilot_rows or 0):
+            raise OrderError("Предложенный объём меньше согласованного пилота")
+        context=dict(brief=self.case.scope,proposal=proposal,revision=revision,
+                     history=self.store.query("SELECT direction,body FROM messages WHERE order_id=? ORDER BY id",(self.case.id,)))
+        worker=self.agency.intelligent
+        key=f"{self.case.id}/change/{revision}/"+sha256(change["body"].encode()).hexdigest()
+        result=await worker.dag.execute(key,[Node("decision","Negotiator",lambda _:worker.routes.confirm_terms(context),context=context)])
+        decision=result["decision"]
+        if not decision["ready"] or decision["blockers"]:
+            self.market.change("terms_unresolved","Изменения не согласованы исполнителем")
+            return False
+        self.agency._check_order_io(self.market,"submit_delivery")
+        with self.store.connection(immediate=True) as db:
+            self.market.exchange_message(db,f"confirmed-{revision}",change["body"],"outbound")
+        return True
+
+    def public_schedule(self,revision,spec):
+        key=self.case.id
+        agreement=self.store.query("SELECT days FROM sandbox_agreements WHERE case_id=? AND revision=1",(key,))[0]
+        start=datetime.fromisoformat(self.public_event("agreement-1")["created_at"])
+        hours=agreement["days"]*24
+        if self.case.total_hours:
+            hours=min(hours,self.case.total_hours)
+        if revision==0 and self.case.pilot_hours:
+            hours=min(hours,self.case.pilot_hours)
+        due=start+timedelta(hours=hours)
+        target=self.case.pilot_rows if revision==0 else self.case.target_rows
+        if revision and self.case.pilot and self.case.exclude_wait:
+            sent=datetime.fromisoformat(self.public_event("submitted-0")["created_at"])
+            answer=datetime.fromisoformat(self.public_event("buyer-delivery-0")["created_at"])
+            if not start<=sent<=answer:
+                raise OrderError("Некорректный интервал ожидания")
+            due+=answer-sent
+            spec["paused_interval"]=[sent.isoformat(),answer.isoformat()]
+        extra=""
+        for version in range(1,revision+1):
+            if version>1 and self.case.revision_hours:
+                answer=datetime.fromisoformat(self.public_event(f"buyer-delivery-{version-1}")["created_at"])
+                due=answer+timedelta(hours=self.case.revision_hours)
+            change=self.public_event(f"change-{version}")
+            if change:
+                agreed=self.public_event(f"confirmed-{version}")
+                if not agreed or agreed["body"]!=change["body"]:
+                    raise OrderError("Нет подтверждения изменения условий")
+                terms=amendment(json.loads(agreed["body"]))
+                target=terms.get("target_rows",target)
+                if "deadline" in terms:
+                    due=datetime.fromisoformat(terms["deadline"])
+                extra+=f"\nПисьменно согласованное изменение v{version} (приоритет над прежними условиями): "+change["body"]
+        spec["deadline"]=due.isoformat()
+        if target and spec.get("source_batch"):
+            spec["target_rows"]=target
+            extra+=f"\nСогласованный объём этого этапа: {target} строк данных."
+        return extra
+
     def public_spec(self):
         from .assessment import execution_spec
         return execution_spec(self.agency, self.case.title + " " + self.case.scope, [n for n in self.case.attachments if n != "ТЗ.pdf"])
@@ -1031,7 +1107,9 @@ class SandboxRun:
             else:
                 spec = dict(kind=self.case.kind, attachments=[filename], revision=revision)
             saved = self.store.query("SELECT deadline FROM orders WHERE id=?", (oid,))
-            if revision in (0,1):
+            if self.market.public:
+                scope+=self.public_schedule(revision,spec)
+            elif revision in (0,1):
                 if saved:
                     spec["deadline"] = saved[0]["deadline"]
                 else:
@@ -1039,8 +1117,6 @@ class SandboxRun:
                     agreed_at = self.store.query("""SELECT m.created_at FROM sandbox_dialog d JOIN messages m ON m.id=d.message_id
                                                 WHERE d.event_key=?""", (key+"/agreement-1",))[0]["created_at"]
                     hours = agreement["days"]*24
-                    if revision==0 and self.case.pilot_hours:
-                        hours = min(hours,self.case.pilot_hours)
                     spec["deadline"] = (datetime.fromisoformat(agreed_at)+timedelta(hours=hours)).isoformat()
             else:
                 spec["deadline"] = self.store.query("SELECT deadline FROM orders WHERE id=?", (key,))[0]["deadline"]
@@ -1160,6 +1236,8 @@ class SandboxRun:
             with self.orders.role("Negotiator", self.case.id):
                 try:
                     if self.ai and (self.case.id in OFFERS or self.market.public):
+                        if self.market.public and not await self.agree_change(revision):
+                            return
                         reply = await self.clarify(revision)
                         if reply is None:
                             return

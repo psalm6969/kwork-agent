@@ -566,8 +566,10 @@ class IntelligentOrders:
                     if batch:
                         from .research import verify_sources
                         from .quality import workbook_values
-                        issues.extend(verify_sources(await drain_thread(workbook_values,checked),
-                                                     json.loads(research.data)["pages"]))
+                        rows=await drain_thread(workbook_values,checked)
+                        issues.extend(verify_sources(rows,json.loads(research.data)["pages"]))
+                        if spec.get("target_rows") and len(next(iter(rows.values()),[]))-1 != spec["target_rows"]:
+                            issues.append("Число строк основного реестра не соответствует договорённости")
                     if self.verify:
                         issues.extend(await drain_thread(self.verify, brief, tuple(files), checked))
                     if semantic_qa and not issues:
