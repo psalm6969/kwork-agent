@@ -268,9 +268,13 @@ async def inspect(runtime, tree, checks, guard, policy=None):
     finally:
         proc.stdin.close()
         try:
+            if asyncio.current_task().cancelling():
+                raise TimeoutError
             await asyncio.wait_for(proc.wait(), 12)
         except TimeoutError:
-            proc.kill()
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
             cleanup = await asyncio.create_subprocess_exec(*cli,"rm","-f",name,env=env,stdout=asyncio.subprocess.DEVNULL)
             await asyncio.wait_for(cleanup.wait(),15)
 

@@ -1,32 +1,52 @@
 """Order-local Developer orchestration. Only the supervisor can submit a DAG."""
 import asyncio
+import re
 from contextlib import AsyncExitStack
 from graphlib import TopologicalSorter
 
 from .app_session import Session
 from .codex import CodexError, authorize, object_schema, route
 from .dag import Node
-from .discovery import discover, verify_hits
+from .toolbox import Toolbox
 from .intelligent import fingerprint_of
-from .platform import drain_thread
+
 from .project_flow import PATCH, TEXT
 from .project_runtime import RASTER, edit, safe
 from .wasm import GuestError
-from .web_qa import PLAN as BROWSER
+
 from .workspace import perform
 
 TIERS = [route("simple"), ("gpt-6-luna","medium"), route("analysis"),
          route("execution"), route("complex"), ("gpt-6.3-astra","medium"), ("gpt-6.3-astra","high")]
-SKILLS = ("order-execution", "data-quality-check", "system-analysis", "bi-analytics")
+SKILLS = ("order-execution", "data-quality-check", "system-analysis", "bi-analytics",
+          "b2b-lead-research", "resource-management")
 STRINGS = {"type":"array", "items":TEXT}
 PLAN = object_schema({"criteria":STRINGS, "strategy":TEXT, "workers":{"type":"array",
     "items":object_schema({"specialty":TEXT,"assignment":TEXT,"paths":STRINGS,
         "depends":{"type":"array","items":{"type":"integer"}},
         "tier":{"type":"integer"}, "justification":TEXT, "skills":STRINGS})}})
-ACTION = object_schema({**PATCH["properties"], **BROWSER["properties"], "finish":{"type":"boolean"}})
+ACTION = object_schema({"summary":TEXT, "limitations":TEXT,
+                        "commands":PATCH["properties"]["commands"], "finish":{"type":"boolean"}})
 
 
-def validate_plan(plan):
+def escalation(job, feedback):
+    tier = job["tier"]
+    if tier <= 2:
+        return True
+    reason = job["justification"].lower()
+    words = set(re.findall(r"[^\W\d_]{4,}",reason))
+    if len(words) < 4:
+        return False
+    if tier < 5:
+        return True
+    # Require a substantive explanation plus independently observable scope or prior failure.
+    hard = len(job["paths"]) > 1 or bool(job["depends"])
+    retry = bool(feedback.get("last"))
+    risk = re.search("risk|loss|corrupt|uncertain|ambig|failure|integrity|race|риск|потер|искаж|неяс|неопредел|ошиб|целост",reason)
+    return bool((hard or retry) and risk and len(words) >= (10 if tier==6 else 6))
+
+
+def validate_plan(plan,feedback=None):
     jobs = plan["workers"]
     if not plan["criteria"] or len(jobs) > 8:
         raise CodexError("Missing criteria or excessive fanout")
@@ -34,7 +54,7 @@ def validate_plan(plan):
     for job in jobs:
         tier = job["tier"]
         if (type(tier) is not int or not 0 <= tier < len(TIERS)
-                or tier > 2 and not job["justification"].strip()
+                or not escalation(job, feedback or {})
                 or set(job["skills"]) - set(SKILLS)
                 or any(type(d) is not int or not 0 <= d < len(jobs) for d in job["depends"])):
             raise CodexError("Invalid worker policy")
@@ -53,7 +73,7 @@ def changes(base, tree):
 
 
 def public_tree(tree):
-    return {p:"[image]" if p.endswith(RASTER) else t for p,t in tree.items()}
+    return {p:"[image]" if p.endswith(RASTER) else f"{len(t)} chars" for p,t in tree.items()}
 
 
 async def guarded(awaitable, guard):
@@ -70,71 +90,83 @@ async def guarded(awaitable, guard):
 
 
 async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=None):
-    """The topic is separately supplied public metadata, never derived from private files."""
+    """Only trusted callers may mark an order as public for network tools."""
     model, runtime, dag = worker.model, worker.project_runtime, worker.dag
     if not worker.store.simulation or model.journal.store is not worker.store:
         raise CodexError("Unverified provider rerouting: simulation only")
     guard()
-    root = key + "/universal-v1/" + fingerprint_of([brief, tree, feedback, public_topic, TIERS])
+    # A single cleared topic does not authorize free-form queries based on private files.
+    public = getattr(worker,"public_research",False) is True
+    root = key + "/universal-v2/" + fingerprint_of([brief, tree, feedback, public_topic, public, TIERS])
     async def once(name, fn, role="Developer"):
         guard()
         result = await dag.execute(root+"/"+name, [Node("step",role,fn)])
         guard()
         return result["step"]
 
-    sources = {}
-    if public_topic:
-        async def search(_):
-            return await guarded(discover(model, public_topic), guard)
-        hits = await once("search",search,"Research")
-        async def verify(_):
-            evidence = await drain_thread(verify_hits, hits["sources"], guard)
-            if not evidence:
-                raise CodexError("No independently matched quotations")
-            return evidence
-        sources = await once("verify",verify,"Research")
-
-    context = {"brief":brief,"tools":runtime.tools,"files":public_tree(tree),
-               "feedback":feedback,"public_evidence":sources}
+    context = {"brief":brief,"tools":runtime.tools.split("Each starts fresh")[0] +
+               " Terminal persists within your session. Offline /wheels contains idna and semver. "
+               "Final checks run in fresh containers without installed dependencies.",
+               "files":public_tree(tree),
+               "feedback":feedback,"public_search":public,"suggested_topic":public_topic}
+    def tools(base):
+        return Toolbox(runtime,base,guard,model,SKILLS,public,public_topic)
+    async def open_session(scope,pair,reason,box):
+        session = Session(model,pair,guard,reason)
+        session.tools = box
+        return await scope.enter_async_context(session.open())
     async with AsyncExitStack() as stack:
         lead = None
+        main_box = await stack.enter_async_context(tools(tree))
         async def supervisor():
             nonlocal lead
             if lead is None:
-                lead = await stack.enter_async_context(Session(model,route("execution"),guard,"orchestrate").open())
+                lead = await open_session(stack,route("execution"),"orchestrate",main_box)
             return lead
 
         async def plan_step(_):
             result = await guarded((await supervisor()).ask({**context,"tiers":dict(enumerate(TIERS)),
-                "skills":SKILLS,"task":"Set acceptance criteria and select technologies. Work alone "
+                "skills":SKILLS,"task":"Inspect via terminal without edits. Set acceptance criteria and select technologies. Work alone "
                 "(workers=[]) unless splitting is useful. Otherwise assign non-overlapping exact file paths, "
                 "zero-based dependency indices, specialty, lowest sufficient tier index and complexity rationale. "
-                "Use tiers 5-6 only for exceptional engineering complexity. Max 8 workers."}, PLAN), guard)
-            validate_plan(result)
+                "Explain complexity and risks in detail for tiers above 2. Reserve tiers 5-6 for complex multi-file or dependent high risk work. Max 8 workers."}, PLAN), guard)
+            validate_plan(result,feedback)
             return result
 
         plan = await once("plan",plan_step)
-        order = validate_plan(plan)
+        order = validate_plan(plan,feedback)
         jobs = plan["workers"]
 
-        async def loop(label, base, job, session_factory, initial):
+        async def loop(label, base, job, session_factory, initial, box):
             current, history = initial, []
-            skills = [(model.skills_root / name / "SKILL.md").read_text(encoding="utf8")[:6000]
-                      for name in job.get("skills",[]) if (model.skills_root/name/"SKILL.md").is_file()]
-            for step in range(8):
+            budget = 12 + min(36, len(initial)//4 + len(plan["criteria"])*2)
+            for step in range(budget):
                 async def propose(_):
+                    if box.tree != current:
+                        await box.reset(current)
                     session = await session_factory()
                     action = await guarded(session.ask({**context,"files":public_tree(current),"plan":plan,
-                        "assignment":job,"skills":skills,"previous":history[-2:],
-                        "task":"Implement and test. Return complete edits and up to 3 argv commands "
-                        "with stdin. Optional cases run local browser assertions. Only assigned paths "
-                        "for workers. Empty edits allowed. finish=true includes reproducible final tests."}, ACTION),guard)
+                        "assignment":job,"previous":history[-2:],
+                        "task":"MANDATORY: call the terminal tool now to inspect, create, edit and test files directly under /work. "
+                        "The terminal is persistent. Only change assigned paths as a worker. "
+                        "Use preview to inspect rendered web work and correct defects. "
+                        "When public research is enabled, search and check quotes with page. Try alternative sources on failure. "
+                        "Return finish=true and reproducible offline tests (argv and stdin) when ready."}, ACTION),guard)
+                    if box.proc:
+                        action["edits"] = changes(current,await box.snapshot())
+                    action.setdefault("edits",[])
+                    if not action["edits"] and not current:
+                        action["finish"] = False
+                        action["commands"] = []
+                    action["evidence"] = box.evidence
                     if label != "lead" and any(e["path"] not in job["paths"] for e in action["edits"]):
                         raise CodexError("Write outside assignment")
                     return action
-                prefix = f"{label}/{step}/" + fingerprint_of([current,history])
+                prefix = f"native/{label}/{step}/" + fingerprint_of([current,history])
                 act = await once(prefix+"/proposal",propose)
                 async def execute(_):
+                    if not current and not act["edits"]:
+                        return {"edits":[],"error":"Workspace is EMPTY. You must invoke terminal to create the assigned files. A summary does not edit files."}
                     try:
                         candidate, report = await perform(runtime,current,act,guard)
                         return {"edits":changes(current,candidate),"report":report}
@@ -144,9 +176,10 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                 if result["edits"]:
                     current = edit(current,result["edits"])
                 history.append({k:v for k,v in result.items() if k!="edits"})
+                box.evidence.update(act.get("evidence",{}))
                 if (act["finish"] and act["commands"] and "report" in result
                         and all(c["exit"] == 0 for c in result["report"]["commands"])):
-                    return {**{k:act[k] for k in PATCH["properties"]},"edits":changes(base,current)}
+                    return {**{k:act[k] for k in PATCH["properties"]},"edits":changes(base,current),"evidence":dict(box.evidence)}
                 if step and history[-1] == history[-2] and not result["edits"]:
                     raise CodexError("No progress")
             raise CodexError("Developer repair budget exhausted")
@@ -166,17 +199,20 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
             async def work(inputs):
                 async with slots, AsyncExitStack() as local:
                     session = None
+                    box = await local.enter_async_context(tools({}))
                     async def acquire():
                         nonlocal session
                         if session is None:
-                            session = await local.enter_async_context(Session(
-                                model,TIERS[job["tier"]],guard,job["justification"]).open())
+                            session = await open_session(local,TIERS[job["tier"]],job["justification"],box)
                         return session
                     inherited = [e for part in inputs.values() for e in part["edits"]]
                     base = edit(tree,inherited) if inherited else tree
-                    return await loop(str(i),base,job,acquire,base)
+                    return await loop(str(i),base,job,acquire,base,box)
             return Node(str(i),"Developer",work,tuple(map(str,sorted(ancestors[i]))),context=job)
 
         parts = await dag.execute(root+"/workers",[specialist(i) for i in order]) if jobs else {}
         merged = [e for i in order for e in parts[str(i)]["edits"]]
-        return await loop("lead",tree,{"integrate":True},supervisor,edit(tree,merged) if merged else tree)
+        for item in parts.values():
+            main_box.evidence.update(item.get("evidence",{}))
+        await main_box.reset(edit(tree,merged) if merged else tree)
+        return await loop("lead",tree,{"integrate":True,"verified":main_box.evidence},supervisor,main_box.tree,main_box)

@@ -1,7 +1,6 @@
 """In-memory project snapshots. Commands never run on the host."""
 from . import web_qa
-from .platform import drain_thread
-from .project_container import ContainerProject, IMAGE
+from .project_container import ContainerProject, IMAGE, run_checked
 from .project_runtime import edit, validate
 from .wasm import GuestError
 
@@ -12,11 +11,11 @@ async def perform(runtime, tree, action, guard):
     guard()
     candidate = edit(tree, action["edits"]) if action["edits"] else validate(tree)
     outputs = []
-    if len(action["commands"]) > 3 or len(action.get("cases", [])) > 4:
+    if len(action["commands"]) > 16 or len(action.get("cases", [])) > 8:
         raise GuestError("Split this tool batch")
     for command in action["commands"]:
         guard()
-        run = await drain_thread(runtime.run_command, candidate, command["argv"], command["stdin"])
+        run = await run_checked(runtime,candidate,command["argv"],command["stdin"],guard)
         outputs.append({"exit":run.code, "out":run.out[:3000], "err":run.err[-3000:]})
         if run.code:
             break

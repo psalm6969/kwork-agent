@@ -1,5 +1,8 @@
 """Opt-in Linux execution. Only a trusted local caller may choose an image."""
 import json
+import asyncio
+from contextvars import ContextVar
+from threading import Event
 import os
 from pathlib import Path
 import re
@@ -10,6 +13,27 @@ from uuid import uuid4
 
 from .project_runtime import Run, validate
 from .wasm import Buffer, GuestError
+_cancel = ContextVar("container_stop", default=None)
+
+
+async def run_checked(runtime, tree, argv, stdin, guard):
+    guard()
+    signal = Event()
+    token = _cancel.set(signal)
+    try:
+        task = asyncio.create_task(asyncio.to_thread(runtime.run_command, tree, argv, stdin))
+    finally:
+        _cancel.reset(token)
+    try:
+        while not task.done():
+            guard()
+            await asyncio.wait({task}, timeout=.2)
+        guard()
+        return task.result()
+    finally:
+        if not task.done():
+            signal.set()
+            await asyncio.gather(task,return_exceptions=True)
 
 # Runs inside the disposable container. No host directory or daemon socket is mounted.
 _BOOT = """
@@ -53,10 +77,14 @@ def ready_wsl_cli():
     cli = wsl_cli()
     deadline = monotonic() + 45
     while (remaining := deadline - monotonic()) > 0:
+        if _cancel.get() and _cancel.get().is_set():
+            raise GuestError("Container stopped")
         try:
             probe = subprocess.run([*cli, "info", "--format", "{{json .SecurityOptions}}"],
-                                   timeout=remaining, capture_output=True)
+                                   timeout=min(remaining,2) if _cancel.get() else remaining, capture_output=True)
         except subprocess.TimeoutExpired:
+            if _cancel.get():
+                continue
             break
         if probe.returncode == 0:
             options = json.loads(probe.stdout)
@@ -113,6 +141,9 @@ class ContainerProject:
 
     @staticmethod
     def execute(cli, args, env, name, payload):
+        signal = _cancel.get()
+        if signal and signal.is_set():
+            raise GuestError("Container stopped")
         out, err = Buffer(65536), Buffer(8192)
 
         def collect(pipe, sink):
@@ -133,7 +164,11 @@ class ContainerProject:
             for t in threads:
                 t.start()
             try:
-                proc.wait(timeout=40)
+                deadline = monotonic()+40
+                while proc.poll() is None:
+                    if monotonic() > deadline or signal and signal.is_set():
+                        raise subprocess.TimeoutExpired(args,40)
+                    sleep(.1)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 subprocess.run(cli + ["rm", "-f", name], timeout=10, env=env,

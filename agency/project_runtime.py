@@ -14,9 +14,16 @@ from .privacy import _secret_key, has_credentials, mask
 from .wasm import Buffer, GuestError, PythonGuest
 
 
+from contextvars import ContextVar
+WIDE = ContextVar("universal_project",default=False)
+
+
 def safe(name):
     parts = name.split("/")
-    if (len(name) > 140 or len(parts) > 8 or not name.endswith(
+    extra = WIDE.get() and (parts[-1] in {"Makefile","Dockerfile","LICENSE","README"} or
+        name.endswith((".ts",".tsx",".jsx",".mjs",".cjs",".toml",".ini",".yaml",".yml",".xml",
+                       ".sh",".rst",".scss",".tsv",".graphql",".vue",".rs",".go",".c",".h",".cpp")))
+    if (len(name) > 140 or len(parts) > 8 or not extra and not name.endswith(
             (".py", ".md", ".html", ".css", ".js", ".json", ".txt", ".csv", ".sql", ".svg", ".jpg", ".jpeg", ".png"))
             or any(not re.fullmatch(r"[a-zA-Z0-9_А-Яа-яЁё][a-zA-Z0-9_А-Яа-яЁё .-]*", x) or x.endswith((".", " "))
                    or x.upper().split(".")[0].rstrip() in {"CON", "PRN", "AUX", "NUL", "COM0", "LPT0",
@@ -122,7 +129,7 @@ def source_text(name, text):
 
 
 def validate(tree):
-    if not 1 <= len(tree) <= 80 or sum(len(t.encode()) for n,t in tree.items() if not n.endswith(RASTER)) > 120000 or sum(len(t) for t in tree.values()) > 4_000_000:
+    if not 1 <= len(tree) <= (1024 if WIDE.get() else 80) or sum(len(t.encode()) for n,t in tree.items() if not n.endswith(RASTER)) > (4<<20 if WIDE.get() else 120000) or sum(len(t) for t in tree.values()) > (16<<20 if WIDE.get() else 4_000_000):
         raise GuestError("Project size outside limits")
     names = {safe(n).lower() for n in tree}
     if len(names) != len(tree) or any(x.startswith(y + "/") for x in names for y in names):
@@ -132,16 +139,21 @@ def validate(tree):
     return {name: source_text(name, text) for name, text in tree.items()}
 
 
-def unpack(data, *, web=False):
-    if len(data) > (4_000_000 if web else 1000000):
+def unpack(data, *, web=False, evidence=None):
+    if len(data) > (17<<20 if WIDE.get() else 4_000_000 if web else 1000000):
         raise GuestError("Archive too large")
     tree = {}
     try:
         with ZipFile(BytesIO(data)) as z:
-            if len(z.infolist()) > 120:
+            if evidence is not None and (z.namelist().count("evidence.xlsx") != 1 or
+                    z.getinfo("evidence.xlsx").file_size != len(evidence) or z.read("evidence.xlsx") != evidence):
+                raise GuestError("Changed evidence workbook")
+            if len(z.infolist()) > (1200 if WIDE.get() else 120):
                 raise GuestError("Too many entries")
-            remaining = 3_000_000 if web else 120000
+            remaining = 16<<20 if WIDE.get() else 3_000_000 if web else 120000
             for e in z.infolist():
+                if evidence is not None and e.filename == "evidence.xlsx":
+                    continue
                 if (e.orig_filename != e.filename or "\\" in e.filename or e.flag_bits & 1
                         or e.compress_type not in (ZIP_STORED, ZIP_DEFLATED)
                         or (e.external_attr >> 16) & 0o170000 not in (0, 0o100000, 0o040000)):
@@ -160,9 +172,11 @@ def unpack(data, *, web=False):
     return validate(tree)
 
 
-def pack(tree):
+def pack(tree, *, evidence=None):
     out = BytesIO()
     with ZipFile(out, "w") as archive:
+        if evidence is not None:
+            archive.writestr(ZipInfo("evidence.xlsx"),evidence)
         for name, text in sorted(validate(tree).items()):
             archive.writestr(ZipInfo(name), file_bytes(name, text))
     return out.getvalue()
