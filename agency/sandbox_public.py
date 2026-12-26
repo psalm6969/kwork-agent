@@ -68,13 +68,18 @@ def public_batch(directory):
     return cases, data.get("scout_topics", []), sha256(manifest).hexdigest()
 
 
+def public_order_id(key,revision):
+    return key+("-pilot" if revision==0 else "" if revision==1 else f"-r{revision}")
+
+
 def buyer_review(root):
     """Only publish public request metadata and read the single matching receipt."""
     from .materials import publish
     folder = Path(root).resolve() / "buyer"
 
     async def review(order_id, revision, artifact):
-        if not re.fullmatch(r"[0-9]+(?:-pilot)?",order_id) or revision not in (0,1):
+        key = order_id.split("-")[0]
+        if not key.isascii() or not key.isdigit() or type(revision)!=int or revision<0 or order_id!=public_order_id(key,revision):
             raise ValueError("Invalid review identity")
         if folder.resolve()!=folder:
             raise ValueError("Invalid exchange directory")
@@ -82,7 +87,7 @@ def buyer_review(root):
         request = folder/(token+".request.json")
         receipt = folder/(token+".receipt.json")
         payload = dict(order_id=order_id,revision=revision,sha256=artifact.checksum,
-                       file=f"{order_id.removesuffix('-pilot')}-v{revision}-{artifact.name}",
+                       file=f"{key}-v{revision}-{artifact.name}",
                        phase="pilot" if revision==0 else "final")
         raw = json.dumps(payload,ensure_ascii=False).encode()
         if request.resolve()!=request or receipt.resolve()!=receipt:
@@ -96,7 +101,10 @@ def buyer_review(root):
         if receipt.stat().st_size>2048:
             raise ValueError("Invalid receipt size")
         result = json.loads(receipt.read_bytes())
-        if not isinstance(result,dict) or set(result)!={"order_id","revision","sha256","verdict"}:
+        required={"order_id","revision","sha256","verdict"}
+        if isinstance(result,dict) and result.get("verdict")=="revision_requested":
+            required.add("changes")
+        if not isinstance(result,dict) or set(result)!=required:
             raise ValueError("Invalid receipt fields")
         return result
     return review

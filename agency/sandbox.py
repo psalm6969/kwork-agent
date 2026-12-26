@@ -23,7 +23,7 @@ from .platform import PlatformError, Project, ProjectPage, Submission
 from .scout import published_at
 from .sandbox_commercial import OFFERS, TERMS, IMAGE, materials, order_id as revision_id
 from .sandbox_cases import BY_ID, CASES, build_input, requirements
-from .sandbox_public import PublicCase, public_batch, buyer_review
+from .sandbox_public import PublicCase, public_batch, buyer_review, public_order_id
 from .sandbox_trials import ATTACHMENTS, TRIALS, requirements as trial_requirements
 from .store import Store, now
 
@@ -299,9 +299,16 @@ class SandboxMarketplace:
             raise OrderError("Исходное вложение изменилось после переговоров")
 
     def order_key(self, revision):
-        if revision == 0 and self.public and self.case.pilot:
-            return self.case.id+"-pilot"
-        return revision_id(self.case.id,revision)
+        return public_order_id(self.case.id,revision) if self.public else revision_id(self.case.id,revision)
+
+    def phase_allowed(self,revision):
+        if type(revision)!=int or revision<0:
+            return False
+        if revision==0:
+            return bool(self.case.pilot)
+        if self.case.pilot and self.delivery_verdict(0)!="approved":
+            return False
+        return revision==1 or self.delivery_verdict(revision-1)=="revision_requested"
 
     async def receive_attachment(self, order_id, path, revision):
         if self.case.id in OFFERS and revision not in (1, 2):
@@ -311,7 +318,7 @@ class SandboxMarketplace:
         if self.case.scenario != "missing_source":
             temp = path.with_name(".incoming" + path.suffix)
             if self.public:
-                if revision not in ((0,1) if self.case.pilot else (1,)) or path.name not in self.case.attachments or not self.store.query(
+                if not self.phase_allowed(revision) or path.name not in self.case.attachments or not self.store.query(
                         "SELECT 1 FROM sandbox_dialog WHERE event_key=?", (self.case.id + "/scope-confirmation",)):
                     raise PlatformError("Вложение не передано заказчиком")
                 temp.write_bytes(self.case.attachments[path.name])
@@ -367,8 +374,7 @@ class SandboxMarketplace:
             raise PlatformError("Неизвестная ревизия")
         if self.order_key(revision) != order_id:
             raise PlatformError("Результат не относится к этому заказу")
-        if self.public and (type(revision) is not int or revision not in ((0,1) if self.case.pilot else (1,))
-                            or revision==1 and self.case.pilot and self.delivery_verdict(0)!="approved"):
+        if self.public and not self.phase_allowed(revision):
             raise OrderError("Нет подтверждённого пилота или неверная фаза")
         if self.case.id in OFFERS and revision == 2 and not self.store.query(
                 "SELECT 1 FROM sandbox_deliveries WHERE case_id=? AND revision=1 AND verdict='revision_requested'", (self.case.id,)):
@@ -400,9 +406,15 @@ class SandboxMarketplace:
                 return "buyer_wait"
             if (not isinstance(receipt, dict) or receipt.get("order_id") != order_id
                     or type(receipt.get("revision")) is not int or receipt.get("revision") != revision or receipt.get("sha256") != checksum
-                    or receipt.get("verdict") not in ("approved" if revision==0 else "accepted", "customer_rejected")):
+                    or receipt.get("verdict") not in (("approved","customer_rejected") if revision==0 else
+                                                      ("accepted","customer_rejected","revision_requested"))):
                 raise OrderError("Неподтверждённая квитанция независимой приёмки")
             verdict = receipt["verdict"]
+            if verdict=="revision_requested":
+                from .privacy import has_credentials
+                changes = receipt.get("changes")
+                if not isinstance(changes,str) or not changes.strip() or len(changes)>1500 or has_credentials(changes):
+                    raise OrderError("Нужно публичное описание правки без секретов")
             before_send()
         elif self.case.id in OFFERS:
             from .sandbox_buyer_checks import accept
@@ -428,6 +440,7 @@ class SandboxMarketplace:
         with self.store.connection(immediate=True) as db:
             db.execute("INSERT INTO sandbox_deliveries VALUES(?,?,?,?,?)", (self.case.id, revision, destination.name, checksum, verdict))
             self.exchange_message(db, f"buyer-delivery-{revision}",
+                                  changes if self.public and verdict=="revision_requested" else
                                   TERMS[self.case.id][4] if self.case.id in TERMS and verdict == "revision_requested"
                                   else "Дополните отчёт новым поставщиком и пересчитайте результат." if verdict == "revision_requested"
                                   else "Пилот согласован. Продолжайте по исходному ТЗ." if verdict=="approved"
@@ -873,7 +886,7 @@ class SandboxRun:
                 self.market.exchange_message(db, "workbook" if full else "sample",
                     ("Прикладываю полный исходный файл для проверки. " if full else
                      "Прикладываю описание и образец исходных данных. ") + json.dumps(supplement, ensure_ascii=False))
-        if revision > 1 and self.store.query("SELECT 1 FROM sandbox_dialog WHERE event_key=?",
+        if not self.market.public and revision > 1 and self.store.query("SELECT 1 FROM sandbox_dialog WHERE event_key=?",
                                              (f"{key}/unresolved-{revision}",)):
             with self.store.connection(immediate=True) as db:
                 self.market.exchange_message(db, f"revision-details-{revision}",
@@ -971,14 +984,21 @@ class SandboxRun:
         return execution_spec(self.agency, self.case.title + " " + self.case.scope, [n for n in self.case.attachments if n != "ТЗ.pdf"])
 
     async def input(self, revision):
-        if self.market.public and revision not in ((0,1) if self.case.pilot else (1,)):
+        if self.market.public and not self.market.phase_allowed(revision):
             raise OrderError("Нужны подтверждённые условия правки покупателя")
         if self.market.public or self.case.id in OFFERS:
             key = self.case.id
             oid = self.market.order_key(revision)
             terms = self.market.terms
-            scope = self.case.brief + "\n" + terms[3] + ("\n" + terms[4] if revision == 2 else "")
-            if revision > 1:
+            scope = self.case.brief + "\n" + terms[3] + ("\n" + terms[4] if revision == 2 and not self.market.public else "")
+            if revision>1 and self.market.public:
+                for version in range(1,revision):
+                    row=self.store.query("""SELECT body FROM sandbox_dialog d JOIN messages m ON d.message_id=m.id
+                        WHERE m.order_id=? AND d.event_key=? AND m.direction='inbound'""",(key,f"{key}/buyer-delivery-{version}"))
+                    if len(row)!=1 or self.market.delivery_verdict(version)!="revision_requested":
+                        raise OrderError("Не подтверждена история правок")
+                    scope+=f"\nПравка к версии {version}: "+row[0]["body"]
+            elif revision > 1:
                 agreed = self.store.query("""SELECT body FROM sandbox_dialog d JOIN messages m ON m.id=d.message_id
                     WHERE m.order_id=? AND d.event_key IN (?,?) ORDER BY m.id""",
                     (key, f"{key}/unresolved-{revision}", f"{key}/revision-details-{revision}"))
@@ -995,12 +1015,13 @@ class SandboxRun:
                 spec["revision"] = revision
                 if revision==0:
                     scope += "\nСейчас выполнить только согласованный промежуточный этап: "+self.case.pilot
-                elif self.case.pilot:
-                    if self.market.delivery_verdict(0)!="approved":
-                        raise OrderError("Согласование пилота не получено")
-                    scope += "\nПилот согласован. Завершить исходное ТЗ полностью. Пилот: "+self.case.pilot
+                elif self.case.pilot or revision>1:
+                    if revision>1:
+                        scope+="\nИсправьте предыдущую версию с учётом согласованных правок. Не теряйте исходные требования."
+                    else:
+                        scope += "\nПилот согласован. Завершить исходное ТЗ полностью. Пилот: "+self.case.pilot
                     if spec.get("web") or spec.get("kind")=="intelligent":
-                        prior = self.store.query("SELECT name,digest FROM sandbox_deliveries WHERE case_id=? AND revision=0",(key,))[0]
+                        prior = self.store.query("SELECT name,digest FROM sandbox_deliveries WHERE case_id=? AND revision=?",(key,revision-1))[0]
                         passed_name = "approved"+Path(prior["name"]).suffix
                         if passed_name.casefold() in {n.casefold() for n in self.case.attachments}:
                             raise OrderError("Конфликт имени пилота")
@@ -1025,7 +1046,7 @@ class SandboxRun:
                 spec["deadline"] = self.store.query("SELECT deadline FROM orders WHERE id=?", (key,))[0]["deadline"]
             directory = self.orders.workspace(oid)
             if not saved:
-                self.orders.create(oid, scope, spec, replaces=key if revision == 2 else None, resume=True)
+                self.orders.create(oid, scope, spec, replaces=self.market.order_key(revision-1) if revision>1 else None, resume=True)
             else:
                 task_path = self.orders.confined(directory / "task.md", directory)
                 spec_path = self.orders.confined(directory / "requirements.json", directory)
@@ -1039,8 +1060,11 @@ class SandboxRun:
                 if digest(target)!=checksum:
                     raise OrderError("Изменился согласованный пилот")
             for filename in (self.case.attachments if self.market.public else spec["attachments"]):
-                if not (directory / "input" / filename).exists():
+                target=self.orders.confined(directory/"input"/filename,directory/"input")
+                if not target.exists():
                     await self.agency.receive_order_attachment(self.market, oid, filename, revision)
+                if self.market.public and digest(target)!=sha256(self.case.attachments[filename]).hexdigest():
+                    raise OrderError("Изменились исходные вложения")
             return
         if self.case.id in TRIALS:
             spec = trial_requirements(self.case)
@@ -1255,9 +1279,9 @@ class SandboxRun:
             if verdict == "accepted":
                 with self.orders.role("Finance", self.case.id):
                     self.settle()
-            status = "revision_required" if verdict == "revision_requested" and self.case.id in OFFERS else verdict
+            status = "revision_required" if verdict == "revision_requested" and (self.market.public or self.case.id in OFFERS) else verdict
             self.store.write("UPDATE orders SET status=?,updated_at=? WHERE id=?",
-                             (status, now(), revision_id(self.case.id, revision)))
+                             (status, now(), self.market.order_key(revision)))
             if verdict in {"accepted", "customer_rejected"}:
                 self.store.mark_scout_stage(self.market.name, self.case.id, "closed", "Виртуальный заказчик завершил приёмку")
             self.market.change(verdict, "Виртуальный покупатель проверил полученный файл")

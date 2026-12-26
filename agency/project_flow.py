@@ -81,7 +81,7 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
             tree = unpack(item.data,web=True)
             if any(tree.get(n)!=t for n,t in original.items()):
                 raise OrderError("Pilot assets changed")
-            instruction += " Extend the approved draft, retaining existing functionality."
+            instruction += " Extend the prior version, retaining existing functionality."
     else:
         name = spec.get("source", "project.zip")
         source = orders.confined(directory / "input" / name, directory / "input")
