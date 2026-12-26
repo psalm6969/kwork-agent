@@ -42,9 +42,19 @@ class CodexResult:
     usage: dict
 
 
+def authorize(model, effort):
+    permitted = {"gpt-6-luna": ("low", "medium"),
+                 "gpt-6.2-sol": ("low", "medium", "high"),
+                 "gpt-6.3-astra": ("medium", "high")}
+    if effort not in permitted.get(model, ()):
+        raise CodexError("Model or effort outside deployment policy")
+    return model, effort
+
+
 def route(task):
     return {
         "simple": ("gpt-6-luna", "low"),
+        "discovery": ("gpt-6-luna", "low"),
         "analysis": ("gpt-6.2-sol", "low"),
         "execution": ("gpt-6.2-sol", "medium"),
         "complex": ("gpt-6.2-sol", "high"),
@@ -247,6 +257,9 @@ class Codex:
                 if read_quota:
                     reply = await send("account/rateLimits/read", request_id=3)
                     bucket = reply.get("rateLimits") or {}
+                    credits = bucket.get("credits") or {}
+                    result["subscription_only"] = (credits.get("hasCredits") is False and
+                                                   credits.get("unlimited") is False)
                     result["quota"] = {
                         name: {"used_percent": item.get("usedPercent"), "resets_at": item.get("resetsAt")}
                         for name in ("primary", "secondary")
@@ -317,12 +330,15 @@ class Codex:
                 raise
 
     async def _run(self, task, prompt, schema, *, role_skills, images=()):
-        model, effort = route(task)
+        model, effort = authorize(*route(task))
+        search = task == "discovery"
         with tempfile.TemporaryDirectory(prefix="kwork-codex-") as scratch:
             root = Path(scratch)
             if not await self.check_login():
                 raise CodexError("Codex CLI не авторизован через ChatGPT")
-            quota = await self.quota()
+            quota = await self.inspect(read_quota=True) if search else await self.quota()
+            if quota.get("subscription_only") is not True:
+                raise CodexLimitError("Subscription-only usage not verified", launched=False)
             blocked, reset = official_limit(quota)
             if blocked:
                 raise CodexLimitError("Официальный лимит Codex исчерпан", retry_at=reset, launched=False)
@@ -340,8 +356,8 @@ class Codex:
             args = [
                 "-a", "never", "exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check",
                 "--sandbox", "read-only", "--disable", "shell_tool", "--disable", "plugins",
-                "--disable", "browser_use", "--disable", "multi_agent",
-                "-c", 'web_search="disabled"', "-c", f'model_reasoning_effort="{effort}"',
+                "--disable", "browser_use", "--no-subagents", "--no-read-memories",
+                "--web-search", "live" if search else "disabled", "-c", f'model_reasoning_effort="{effort}"',
                 "--model", model, "--json", "--output-schema", str(root / "schema.json"),
                 "--output-last-message", str(result), "-",
             ]
@@ -373,6 +389,7 @@ class Codex:
                     raise CodexLimitError("Codex сообщил об ограничении использования")
                 raise CodexError("Codex не вернул структурированный результат")
             usage = {}
+            searches = []
             for line in stdout.splitlines():
                 try:
                     event = json.loads(line)
@@ -380,6 +397,13 @@ class Codex:
                     continue
                 if event.get("type") == "turn.completed":
                     usage = event.get("usage", {})
+                item = event.get("item") or {}
+                if event.get("type") == "item.completed" and item.get("type") == "web_search":
+                    searches.append(item.get("query"))
+            if search and not searches:
+                if trace:
+                    trace(state="failed")
+                raise CodexError("No completed Web Search event")
             try:
                 data = json.loads(result.read_text(encoding="utf-8"))
             except (ValueError, UnicodeError):
@@ -390,6 +414,8 @@ class Codex:
                 if trace:
                     trace(state="failed")
                 raise CodexError("Схема результата Codex не совпадает")
+            if search:
+                data["searches"] = searches
             if trace:
                 trace(result=json.dumps(data, ensure_ascii=False), usage=json.dumps(usage), state="done")
             return CodexResult(data, model, effort, elapsed, usage)
