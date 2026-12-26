@@ -19,7 +19,8 @@ def test_assets():
 
 
 @pytest.mark.skipif(os.getenv("AGENCY_TEST_ROOTLESS")!="1",reason="pinned image")
-def test_web(tmp_path,monkeypatch):
+@pytest.mark.parametrize("variant",["original","fake","persistent"])
+def test_web(tmp_path,monkeypatch,variant):
     from agency.assessment import execution_spec
     from agency.engine import Agency
     from agency.intelligent import IntelligentOrders
@@ -41,7 +42,7 @@ def test_web(tmp_path,monkeypatch):
             if schema==PLAN:
                 data=dict(cases=[dict(criterion="submit",steps=[
                     dict(action=a,selector=b,value=c) for a,b,c in [
-                    ("click","a",""),("url","","/#go"),("fill","input","fruit"),("click","button",""),("text","output","FRUIT")]])])
+                    ("click","a",""),("url","","/#go"),("fill","input","fruit"),("click","button",""),("text","output","FRUIT" if variant=="original" else "SAVED")]])])
             elif images:
                 assert len(images)==3 and all(i.startswith(b"\x89PNG") for i in images)
                 data=dict(passed=True,reason="fixture")
@@ -52,6 +53,20 @@ def test_web(tmp_path,monkeypatch):
 def application(env,start):
     start("200 OK",[])
     return [json.dumps(env["wsgi.input"].read().decode().upper()).encode()]"""}
+                if variant=="fake":
+                    del files["app.py"]
+                    files["site.js"]='document.querySelector("form").onsubmit=e=>{e.preventDefault();document.querySelector("output").textContent="SAVED"}'
+                elif variant=="persistent":
+                    files["site.js"]=files["site.js"].replace('o.body=document.querySelector("input").value','const d={};d.item=document.querySelector("input").value;o.body=JSON.stringify(d)')
+                    files["app.py"]="""import os,json
+from pathlib import Path
+def application(env,start):
+    path=Path(os.environ.get('RECORDS_FILE','records.jsonl'))
+    item=json.loads(env["wsgi.input"].read())
+    if not path.exists() or item not in list(map(json.loads,path.read_text().splitlines())):
+        with path.open('a') as f: print(json.dumps(item),file=f)
+    start("200 OK",[])
+    return [json.dumps("SAVED").encode()]"""
                 data=dict(summary="web",limitations="",edits=[dict(path=n,text=t,delete=False) for n,t in files.items()],
                           commands=[dict(argv=["node","--check","site.js"],stdin="")])
             return CodexResult(data,"offline","low",0,{})
@@ -62,9 +77,25 @@ def application(env,start):
     agency=Agency(store,[],orders=orders,intelligent=flow,external_writes=False,stop_file=tmp_path/"stop.flag")
     agency.container_ready=True
     assert execution_spec(agency,"landing page",[])["web"]
-    home=orders.create("web","HTML uppercase form",execution_spec(agency,"HTML uppercase form",["Мой знак.svg"]))
+    home=orders.create("web","HTML uppercase form" if variant=="original" else "HTML сохранять заявки на сервере",execution_spec(agency,"HTML uppercase form",["Мой знак.svg"]))
     (home/"input/Мой знак.svg").write_text(ICON,encoding="utf8")
     result=asyncio.run(flow.run("web"))
+    if variant=="fake":
+        assert result.status=="needs_review" and "No verified server write" in result.message,result
+        return
     assert result.status=="qa_passed",result
     assert len(list((home/"qa").glob("*.png")))==3
     assert "app.py" in unpack(orders.verified_delivery("web").data,web=True)
+
+
+def test_record_snapshot_failures():
+    from agency.web_qa import check_write,persistence
+    import base64
+    req=["api/add","","POST","application/json",base64.b64encode(b'{"a":"item"}').decode()]
+    saved=[{"a":"item"}]
+    assert persistence("Нужно сохранять заявки на сервере")=="deduplicate"
+    for outputs in [[[]],[[{"a":"fake"}]],[saved,[]],[saved,saved,[200,""],saved*2]]:
+        async def rpc(_):
+            return outputs.pop(0)
+        with pytest.raises(GuestError):
+            asyncio.run(check_write(rpc,req,[],{"item"},"deduplicate"))

@@ -72,6 +72,8 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         original = tree = web_qa.assets(orders, directory, inputs, spec.get("attachments", []), captured)
         contract = {"protected": list(original), "boundary": []}
         instruction += web_qa.BUILD
+        if policy := web_qa.persistence(brief):
+            instruction += web_qa.STORAGE + policy
         if spec.get("approved"):
             name, checksum = spec["approved"]
             item = inputs.capture(orders.confined(directory/"input"/name,directory/"input"),expected=checksum)
