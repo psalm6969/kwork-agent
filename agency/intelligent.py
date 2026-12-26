@@ -389,6 +389,12 @@ class IntelligentOrders:
             if len(files) >= 16 or any(file.name.casefold() == research.name.casefold() for file in files):
                 raise OrderError("Конфликт вложений с результатами Research")
             files.append(research)
+            if spec.get("organization_search"):
+                from .research import coverage
+                assessment=coverage(json.loads(research.data),brief,spec.get("target_rows"))
+                write_json(directory/"logs"/"coverage.json",assessment)
+                if not assessment["candidates"] or assessment["shortfall"]:
+                    raise ResearchError(f"Недостаточно подтверждаемых кандидатов: {assessment['candidates']}, см. coverage.json")
         inputs.verify()
         source_lookup = {name: checksum for name, checksum in inputs.hashes.items() if "/" in name}
         guest_kind = "wasi-memory-v3" if self.guest is None or type(self.guest) is PythonGuest else "fixture"

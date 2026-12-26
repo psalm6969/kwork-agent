@@ -122,3 +122,30 @@ def test_organization_provenance():
     pages.pop()
     audit[1][1]="Invented"
     assert verify_sources(book,pages)
+
+
+def test_directory_without_seeds(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from agency.assessment import execution_spec
+    from agency.research import DIRECTORY,coverage
+    from agency.wasm import PythonGuest
+    guest=object.__new__(PythonGuest)
+    agency=SimpleNamespace(store=SimpleNamespace(settings=lambda:dict(mode="sandbox")),
+                           intelligent=SimpleNamespace(guest=guest))
+    spec=execution_spec(agency,"Реестр организаций в Excel",[])
+    assert spec["seeds"]==[DIRECTORY]
+    assert not execution_spec(agency,"Очистить Excel",[])
+    calls=[]
+    def response(self,url):
+        calls.append(url)
+        if url.endswith("robots.txt"):
+            return 404,"",b""
+        index=1 if "number%5D=1" in url else 2
+        item=dict(id="A"*19+str(index),attributes=dict(entity=dict(legalName=dict(name="E"+str(index)),
+                  legalAddress=dict(country="FI"),status="ACTIVE")))
+        return 200,"application/json",json.dumps(dict(data=[item],links=dict(next=url.replace("number%5D=1","number%5D=2") if index==1 else None))).encode()
+    monkeypatch.setattr(PublicResearch,"_request",response)
+    data=json.loads(PublicResearch(["api.gleif.org"]).batch(spec["seeds"],["robotics"],tmp_path).read_bytes())
+    assert len(calls)==3 and "robotics" in calls[1]
+    assert coverage(data,"organizations",4)["shortfall"]==2
+    assert coverage(data,"ИНН",4)["candidates"]==0

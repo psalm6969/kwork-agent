@@ -21,6 +21,10 @@ MAX_PAGE = 1_500_000
 USER_AGENT = "KworkAgencySandbox/1.0"
 
 
+DIRECTORY = ("https://api.gleif.org/api/v1/lei-records?filter%5Bfulltext%5D={query}"
+             "&page%5Bnumber%5D=1&page%5Bsize%5D=25")
+
+
 class ResearchError(RuntimeError):
     pass
 
@@ -129,6 +133,40 @@ class Document(HTMLParser):
                 self.rows.append(row)
 
 
+def parse_page(url,body):
+    page=Document()
+    if urlsplit(url).hostname!="api.gleif.org":
+        page.feed(body.decode("utf8","replace"))
+        return page
+    try:
+        response=json.loads(body)
+        page.title="GLEIF LEI"
+        for record in response["data"]:
+            entity=record["attributes"]["entity"]
+            address=entity["legalAddress"]
+            values={"lei":record["id"],"name":entity["legalName"]["name"],"status":entity["status"],
+                    "legaladdress":", ".join(address.get("addressLines") or []),
+                    "city":address.get("city"),"country":address.get("country")}
+            fields={k:v for k,v in values.items() if isinstance(v,str) and v.strip()}
+            page.columns[str(len(page.rows))]=list(fields)
+            page.rows.append(list(fields.values()))
+        link=response.get("links",{}).get("next")
+        if link and link.startswith("https://api.gleif.org/api/v1/lei-records?"):
+            page.links.append((link,"next",None))
+    except (KeyError,TypeError,ValueError,AttributeError) as exc:
+        raise ResearchError("Invalid GLEIF response") from exc
+    return page
+
+
+def coverage(manifest,brief,target=None):
+    records=manifest["organizations"]
+    key="inn" if re.search(r"\bИНН\b",brief,re.I) else None
+    candidates=sum(not row["conflicts"] and (key is None or row["key"]==key) for row in records)
+    return dict(target=target,candidates=candidates,conflicts=sum(bool(r["conflicts"]) for r in records),
+                unavailable=len(manifest["failures"]),incomplete=manifest["incomplete"],
+                shortfall=max(0,target-candidates) if target else None)
+
+
 class PinnedHTTPS(http.client.HTTPSConnection):
     def __init__(self, host, address):
         super().__init__(host, timeout=10, context=ssl.create_default_context())
@@ -213,10 +251,10 @@ class PublicResearch:
         if not self.robots[host].can_fetch(USER_AGENT, url):
             raise ResearchError("Путь закрыт правилами robots.txt")
         status, content_type, body = self._request(url)
-        if status != 200 or "html" not in content_type.lower():
-            raise ResearchError(f"HTML не получен (HTTP {status})")
-        page = Document()
-        page.feed(body.decode("utf-8", errors="replace"))
+        mime = "json" if host=="api.gleif.org" else "html"
+        if status!=200 or mime not in content_type.lower():
+            raise ResearchError(f"Missing {mime} (HTTP {status})")
+        page=parse_page(url,body)
         return page, sha256(body).hexdigest(), body
 
     def collect(self, seeds, selectors, directory, *, require_follow=True):
@@ -291,10 +329,15 @@ class PublicResearch:
         size = 0
         from urllib.parse import quote_plus
         for seed in seeds:
+            if seed==DIRECTORY:
+                terms=[v.strip() for v in selectors if re.fullmatch(r"[^\W\d_][^\W\d_ -]*(?:[ -][^\W\d_]+){0,2}",v.strip()) and 3<=len(v.strip())<=48]
+                for term in terms[:4]:
+                    queue[seed.replace("{query}",quote_plus(term))]=10000
+                continue
             seed = seed.replace("{query}",quote_plus(" ".join(sorted(words))[:180]))
             self._validate(seed)
             queue[seed] = 10000
-        while queue and len(seen)<limit and size < 30_000_000:
+        while queue and len(seen)<limit and size < (3_000_000 if DIRECTORY in seeds else 30_000_000):
             if stopped():
                 raise ResearchError("Research paused")
             url = max(queue,key=queue.get)
@@ -315,8 +358,7 @@ class PublicResearch:
                 raw = file.read_bytes()
                 if meta["url"]!=url or sha256(raw).hexdigest()!=meta["sha256"]:
                     raise ResearchError("Snapshot mismatch")
-                page = Document()
-                page.feed(raw.decode("utf8","replace"))
+                page=parse_page(url,raw)
             else:
                 try:
                     page, checksum, raw = self.fetch(url)

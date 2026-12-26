@@ -17,7 +17,7 @@ def capabilities(agency):
     return {
         "подтверждено": ["CSV, JSON, проверка таблиц Excel средствами Python",
                          "многофайловые Python-проекты, тесты и правки в изоляции"],
-        "поиск": "HTTPS по разрешённому каталогу, таблицы и JSON-LD" if getattr(agency,"research_seeds",()) else "Каталог поиска не подключён",
+        "поиск": "HTTPS по разрешённому каталогу, таблицы и JSON-LD" if getattr(agency,"research_seeds",()) else "Поиск юрлиц по GLEIF (LEI). Не подтверждает ИНН, услуги и данные ЕГРЮЛ.",
         "технический маршрут": "ZIP до 80 текстовых файлов, 120000 байт, Python CLI с JSON-ответом. "
                                "Только локальные проверки. Не обещать Node-проекты, сеть или установку пакетов.",
         "WASI": {"активен": wasi, "Python": RELEASE, "вход/выход байт": [MAX_INPUT, MAX_OUTPUT],
@@ -52,6 +52,9 @@ def supports_offer(agency, text):
     return supported_for_auto("", text) or (wasi and bool(re.search(r"excel|xlsx", text, re.I)))
 
 
+REGISTER = re.compile(r"организац|компани[йия]|юр(?:идическ|\s*лиц)|поставщик|предприяти|compan(?:y|ies)|suppliers?|organizations?",re.I)
+
+
 def execution_spec(agency, brief, names):
     from .intelligent import MARK
     from .kwork_exchange import allowed_file
@@ -68,12 +71,16 @@ def execution_spec(agency, brief, names):
         except GuestError:
             return None
         return {"kind":"technical_project","web":True,"attachments":names}
-    if (not names and getattr(agency,"research_seeds",()) and not unsupported_stack(brief)
+    seeds = list(getattr(agency,"research_seeds",()))
+    if not names and not seeds and REGISTER.search(brief):
+        from .research import DIRECTORY
+        seeds = [DIRECTORY]
+    if (not names and seeds and not unsupported_stack(brief)
             and capabilities(agency)["WASI"]["активен"] and agency.intelligent
             and agency.store.settings()["mode"] in {"sandbox","semi_auto","full_auto"}
             and re.search(r"excel|xlsx|таблиц",brief,re.I)):
         return dict(kind="intelligent",attachments=[],deliverable="xlsx",discover_sources=True,
-                    seeds=list(agency.research_seeds),source_batch=128)
+                    seeds=seeds,source_batch=128,organization_search=bool(REGISTER.search(brief)))
     if not names or not all(map(allowed_file, names)) or len(set(n.casefold() for n in names)) != len(names):
         return None
     text = brief.casefold()
