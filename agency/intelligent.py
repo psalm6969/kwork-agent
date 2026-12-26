@@ -457,10 +457,12 @@ class IntelligentOrders:
         result_contract = ('Напечатай ровно один JSON: {"sheets":{"Имя":[[заголовки],[данные]]}}. ' if format_ == "xlsx"
                            else 'Напечатай ровно один JSON: {"document":"Содержимое Markdown"}. ')
         if batch:
-            result_contract += ('В research.json records: values — исходные поля строки, sources — ссылки, '
-                'distinct_hosts — число разных хостов. Удали повторы. Каждая строка каждого листа должна содержать '
-                'минимум два точных поля одной записи и URL подтверждения. Дату можно задать как {"date":"YYYY-MM-DD"}. '
-                'Не выдумывай значения и не включай заголовки источника как данные. ')
+            result_contract += ("В research.json records — исходные строки values со ссылками sources. "
+                "organizations: key, identifier, evidence (поле -> значение -> URL), conflicts. "
+                "Для юрлиц свяжи поля строго по ID, не объединяй по телефону. Укажи ID на каждом листе. "
+                "Цитируй URL в столбцах Источник или URL, допускается отдельный лист по ID. "
+                "Конфликты исключай. Служебный столбец Количество источников вычисляй по уникальным URL. "
+                "Недоказанные поля не выдавай за факты. Для безымянных таблиц сохраняй порядок полей. ")
         for turn in range(1, 3):
             cache = self.library.get(contract) if turn == 1 and self.cross_order_tools else None
             payload = {"brief": brief, "developer_task": plan["developer"], "data_task": plan["data"],

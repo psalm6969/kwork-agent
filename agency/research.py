@@ -29,6 +29,7 @@ class ResearchError(RuntimeError):
 class Row:
     values: list = field(default_factory=list)
     text: list | None = None
+    heading: bool = False
 
 
 class Document(HTMLParser):
@@ -44,13 +45,19 @@ class Document(HTMLParser):
         self.visible = []
         self.skip = False
         self.structured = None
+        self.columns = {}
+        self.header = []
 
     def handle_starttag(self, tag, attrs):
         if tag in {"script","style"}:
             self.skip = True
             self.structured = [] if dict(attrs).get("type")=="application/ld+json" else None
+        if tag=="table":
+            self.header=[]
         if tag == "tr":
             self.open_rows.append(Row())
+        if tag=="th" and self.open_rows:
+            self.open_rows[-1].heading=True
         elif tag in {"td", "th"} and self.open_rows:
             self.open_rows[-1].text = []
         elif tag == "a" and (href := dict(attrs).get("href")):
@@ -93,10 +100,11 @@ class Document(HTMLParser):
                 if isinstance(records,list):
                     for item in records[:1000]:
                         if isinstance(item,dict) and item.get("name"):
-                            fields = [str(v) for k,v in sorted(item.items()) if not k.startswith("@")
-                                      and type(v) in (str,int,float) and 0<len(str(v))<=300]
+                            fields = {k:str(v) for k,v in sorted(item.items()) if not k.startswith("@")
+                                      and type(v) in (str,int,float) and 0<len(str(v))<300}
                             if 2<=len(fields)<=40:
-                                self.rows.append(fields)
+                                self.columns[str(len(self.rows))]=list(fields)
+                                self.rows.append(list(fields.values()))
             self.structured = None
         if tag == "title":
             self.in_title = False
@@ -111,7 +119,12 @@ class Document(HTMLParser):
                 row.values.append(" ".join(" ".join(row.text).split())[:300])
                 row.text = None
         elif tag == "tr" and self.open_rows:
-            row = self.open_rows.pop().values
+            entry = self.open_rows.pop()
+            row = entry.values
+            if entry.heading:
+                self.header=row
+            elif self.header:
+                self.columns[str(len(self.rows))]=self.header
             if 2 <= len(row) <= 40 and any(row):
                 self.rows.append(row)
 
@@ -318,7 +331,12 @@ class PublicResearch:
                 publish(file,raw)
                 publish(checkpoint,json.dumps(meta).encode())
             size += len(raw)
-            rows = [row for row in page.rows[:1000] if not any(len(c)>=300 for c in row)]
+            rows,columns=[],{}
+            for i,row in enumerate(page.rows[:1000]):
+                if all(len(c)<300 for c in row):
+                    if str(i) in page.columns:
+                        columns[str(len(rows))]=page.columns[str(i)]
+                    rows.append(row)
             for row in rows:
                 norm = tuple(c.casefold() for c in row)
                 facts.setdefault(norm,dict(values=row,sources=[]))
@@ -326,7 +344,7 @@ class PublicResearch:
                 if url not in links:
                     links.append(url)
             pages.append(dict(**meta,title=page.title[:240],source_dates=page.dates,
-                              html_file=file.name,rows=rows,excerpt=" ".join(page.visible)[:2500]))
+                              html_file=file.name,rows=rows,columns=columns,excerpt=" ".join(page.visible)[:2500]))
             for href,label,row in page.links[:2000]:
                 try:
                     link = urldefrag(urljoin(url,href)).url
@@ -345,7 +363,12 @@ class PublicResearch:
             raise ResearchError("No permitted sources responded")
         for fact in facts.values():
             fact["distinct_hosts"] = len({urlsplit(link).hostname for link in fact["sources"]})
-        data = json.dumps(dict(pages=pages,records=list(facts.values()),failures=failures,
+        entities = organizations(pages)
+        register = [dict(key=k,identifier=v,evidence=claims,
+                         conflicts=[name for name,choices in claims.items() if len(choices)>1])
+                    for (k,v),claims in entities.items() if k==next(name for name in IDS if name in claims and any(
+                        valid_id(name,value) for value in claims[name]))]
+        data = json.dumps(dict(pages=pages,records=list(facts.values()),organizations=register,failures=failures,
             incomplete=bool(queue or failures or blocked)),ensure_ascii=False,separators=(",",":")).encode()
         if len(data)>3_900_000:
             raise ResearchError("Reduce source batch size; snapshots saved")
@@ -354,22 +377,148 @@ class PublicResearch:
         return result
 
 
-def verify_sources(book, pages):
-    """Factual registers only. Match literal fields within one cited record, never across entities."""
-    import datetime as dt
-    def canonical(cell):
-        if isinstance(cell,dt.datetime):
-            cell = cell.date()
-        return " ".join(str(cell).casefold().split())
-    index = {p["url"]: [set(map(canonical,row)) for row in p["rows"]] for p in pages}
-    seen = set()
-    for rows in book.values():
+ALIASES = {
+    "инн": "inn", "taxid": "inn", "огрн": "ogrn", "registrationnumber": "ogrn",
+    "название": "name", "наименование": "name", "организация": "name", "компания": "name",
+    "названиекомпании": "name", "наименованиеорганизации": "name", "legalname": "name",
+    "статус": "status", "адрес": "address", "телефон": "phone", "telephone": "phone",
+    "сайт": "website", "почта": "email", "количествоисточников": "sourcecount",
+}
+IDS = ("inn","ogrn","lei","companynumber")
+
+
+def field(label):
+    key = re.sub(r"[\W_]", "", str(label).casefold())
+    return ALIASES.get(key,key)
+
+
+def canonical(key,value):
+    from datetime import datetime
+    if isinstance(value,datetime):
+        value=value.date()
+    text=" ".join(str(value).split())
+    if key in ("inn","ogrn","phone","lei"):
+        text=re.sub(r"[\s()-]", "",text)
+        if key=="phone":
+            text=re.sub(r"^(?:\+7|8)(?=\d{10}$)","7",text)
+    if key=="website":
+        return text.rstrip("/")
+    return text.casefold()
+
+
+def valid_id(key,value):
+    if key=="inn":
+        if not re.fullmatch(r"[0-9]{10}(?:[0-9]{2})?",value) or len(set(value))==1:
+            return False
+        weights = ([2,4,10,3,5,9,4,6,8],) if len(value)==10 else (
+            [7,2,4,10,3,5,9,4,6,8],[3,7,2,4,10,3,5,9,4,6,8])
+        return all(sum(int(c)*w for c,w in zip(value,a))%11%10==int(value[len(a)]) for a in weights)
+    if key=="ogrn":
+        return bool(re.fullmatch(r"[1-9][0-9]{12}(?:[0-9]{2})?",value)) and int(value[:-1])%(len(value)-2)%10==int(value[-1])
+    return bool(re.fullmatch(r"[a-z0-9]{20}" if key=="lei" else r"[a-z0-9-]{4,30}",value))
+
+
+def source_rows(page):
+    headers=page.get("headers",[])
+    for i,row in enumerate(page["rows"]):
+        if isinstance(row,dict):
+            yield {field(k):v for k,v in row.items()}
+            continue
+        if any(field(v) in IDS for v in row) and len(row)>1:
+            headers=row
+            continue
+        labels=page.get("columns",{}).get(str(i),headers)
+        if labels and len(labels)==len(row) and len(set(map(field,labels)))==len(row):
+            yield dict(zip(map(field,labels),row))
+
+
+def organizations(pages):
+    # Preserve disagreements. Only join records on a common stable, valid ID.
+    from collections import defaultdict
+    result=defaultdict(lambda:defaultdict(lambda:defaultdict(list)))
+    for page in pages:
+        for record in source_rows(page):
+            for key in IDS:
+                identity=canonical(key,record.get(key,""))
+                if not valid_id(key,identity):
+                    continue
+                for k,v in record.items():
+                    if v is not None and str(v).strip():
+                        urls=result[(key,identity)][k][canonical(k,v)]
+                        if page["url"] not in urls:
+                            urls.append(page["url"])
+    return result
+
+
+def verify_sources(book,pages):
+    """Verify each register field against cited evidence for the same entity."""
+    index={p["url"]:p for p in pages}
+    orgs=organizations(pages)
+    groups={}
+    seen=set()
+    for sheet,rows in book.items():
+        if len(rows)<2:
+            return ["Empty sheet"]
+        labels=list(map(field,rows[0]))
+        identifier=next((k for k in IDS if k in labels),None)
+        if not identifier and (orgs or set(labels)&{"name","address","status","phone","company"}):
+            return ["Missing organization identifier"]
         for row in rows[1:]:
-            urls = [v for v in row if isinstance(v,str) and v in index]
-            values = tuple(canonical(v) for v in row if v not in urls and v is not None and v!="")
-            if len(set(values))<2 or not urls or values in seen:
-                return ["Duplicate, insufficient data or missing citation"]
-            seen.add(values)
-            if not all(any(set(values)<=record for record in index[url]) for url in urls):
-                return ["Fields not confirmed together by the cited source"]
-    return [] if seen else ["No evidence rows"]
+            if len(row)!=len(labels):
+                return ["Invalid register shape"]
+            values={}
+            urls=set()
+            count=None
+            for k,v in zip(labels,row):
+                if v in (None,""):
+                    continue
+                if re.match(r"^(?:источник|ссылка|source|url|proof|доказательство)",k) and k!="sourcecount":
+                    if v not in index:
+                        return ["Unknown citation"]
+                    urls.add(v)
+                elif k=="sourcecount":
+                    count=v
+                elif k.startswith(("неподтверждено","unverified")):
+                    continue
+                elif not k or k in values:
+                    return ["Ambiguous register header"]
+                else:
+                    values[k]=canonical(k,v)
+            if not identifier:
+                # Unlabelled non-entity datasets retain strict source column order.
+                signature=tuple(values.values())
+                if len(signature)<2 or signature in seen or not urls:
+                    return ["Duplicate or unsupported record"]
+                seen.add(signature)
+                for url in urls:
+                    page=index[url]
+                    if not any(tuple(canonical(k,v) for k,v in zip(values,r))==signature
+                               and len(r)==len(signature) for r in page["rows"]):
+                        return ["Source column mismatch"]
+                if count is not None and count!=len(urls):
+                    return ["Incorrect source count"]
+                continue
+            identity=(identifier,values.get(identifier,""))
+            if identity not in orgs:
+                return ["Invalid or unsourced organization ID"]
+            group=groups.setdefault(identity,dict(fields={},urls=set(),sheets=set(),counts=[]))
+            if sheet in group["sheets"] or any(k!=identifier and k in group["fields"] for k in values):
+                return ["Duplicate organization"]
+            group["fields"].update(values)
+            group["urls"].update(urls)
+            group["sheets"].add(sheet)
+            if count is not None:
+                group["counts"].append(count)
+    for identity,group in groups.items():
+        evidence=orgs[identity]
+        urls=group["urls"]
+        if not urls or len(group["fields"])<2 or any(v!=len(urls) for v in group["counts"]):
+            return ["Missing citations or incorrect derived fields"]
+        if any(len(choices)>1 for choices in evidence.values()):
+            return ["Conflicting sources for organization"]
+        if not urls.issubset(evidence[identity[0]][identity[1]]):
+            return ["Source belongs to another organization"]
+        for key,value in group["fields"].items():
+            if not urls.intersection(evidence.get(key,{}).get(value,())):
+                return ["Field not confirmed: "+key]
+    return [] if groups or seen else ["No evidence rows"]

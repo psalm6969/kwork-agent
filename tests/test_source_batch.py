@@ -95,3 +95,30 @@ print(json.dumps(dict(sheets=dict(Stock=rows))))""")
     result=asyncio.run(worker.run("catalog"))
     assert result.status=="qa_passed",result
     assert len(workbook_values(orders.verified_delivery("catalog"))["Stock"])==81
+
+
+def test_organization_provenance():
+    number="7707083893"
+    a,b="https://a.test","https://b.test"
+    pages=[dict(url=a,rows=[["ИНН","Название","Адрес"],["7707 083893","Example","North"]]),
+           dict(url=b,rows=[["Статус","ИНН"],["Active",number]])]
+    main=[["Компания","ИНН","Адрес"],["Example",number,"North"]]
+    audit=[["ИНН","Статус","Источник 1","Источник 2","Количество источников"],[number,"Active",a,b,2]]
+    book={"data":main,"evidence":audit}
+    assert verify_sources(book,pages)==[]
+    main.append(["Example","7707-083893","South"])
+    assert "Duplicate" in verify_sources(book,pages)[0]
+    main.pop()
+    main[1]=[number,"Example","North"]
+    assert verify_sources(book,pages)
+    main[1]=["North",number,"Example"]
+    assert verify_sources(book,pages)
+    main[1]=["Example",number,"North"]
+    audit[1][-1]=1
+    assert verify_sources(book,pages)
+    audit[1][-1]=2
+    pages.append(dict(url="https://c.test",rows=[["ИНН","Статус"],[number,"Inactive"]]))
+    assert "Conflicting" in verify_sources(book,pages)[0]
+    pages.pop()
+    audit[1][1]="Invented"
+    assert verify_sources(book,pages)
