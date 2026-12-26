@@ -15,6 +15,7 @@ import time
 
 
 _TRACE = ContextVar("codex_process_trace", default=None)
+_ROUTE = ContextVar("codex_route", default=None)
 CODEX_SLOTS = Path(__file__).resolve().parents[1] / "state" / "runtime" / "codex-slots"
 
 
@@ -49,6 +50,21 @@ def authorize(model, effort):
     if effort not in permitted.get(model, ()):
         raise CodexError("Model or effort outside deployment policy")
     return model, effort
+
+
+def routing_event(event, audit):
+    kind = event.get("method", event.get("type", ""))
+    data = event.get("params") or event
+    actual = data.get("toModel") or data.get("to_model") or data.get("model")
+    effort = data.get("effort") or data.get("reasoningEffort") or data.get("reasoning_effort")
+    if actual:
+        audit["actual_model"] = actual
+    if effort:
+        audit["actual_effort"] = effort
+    if ("rerout" in kind.lower() or actual and actual != audit["requested_model"]
+            or effort and effort != audit["requested_effort"]):
+        audit["blocked"] = True
+        raise CodexError("Provider routing changed, result quarantined")
 
 
 def route(task):
@@ -136,7 +152,7 @@ class Codex:
             raise ValueError("Codex concurrency must be between 1 and 16")
         self._slots = asyncio.Semaphore(concurrency)
         self.concurrency = concurrency
-        self.slot_dir = slot_dir
+        self.slot_dir = CODEX_SLOTS
         self.daily_limit = None  # legacy constructor argument, no local daily cap
         self._quota_lock = asyncio.Lock()
         self._login_lock = asyncio.Lock()
@@ -172,15 +188,17 @@ class Codex:
                     event = json.loads(raw)
                 except (ValueError, UnicodeError):
                     continue
-                if event.get("type") == "thread.started" and isinstance(event.get("thread_id"), str):
+                routing_event(event, _ROUTE.get())
+                if trace and event.get("type") == "thread.started" and isinstance(event.get("thread_id"), str):
                     trace(thread_id=event["thread_id"])
-                elif event.get("type") == "turn.completed":
+                elif trace and event.get("type") == "turn.completed":
                     trace(usage=json.dumps(event.get("usage", {})))
             return bytes(output)
 
         try:
-            if trace:
-                trace(pid=process.pid, started_at=utc_stamp(), state="running")
+            if trace or _ROUTE.get() is not None:
+                if trace:
+                    trace(pid=process.pid, started_at=utc_stamp(), state="running")
                 async with asyncio.timeout(timeout), asyncio.TaskGroup() as group:
                     output = group.create_task(collect())
                     errors = group.create_task(process.stderr.read())
@@ -188,6 +206,10 @@ class Codex:
                 out, err = output.result(), errors.result()
             else:
                 out, err = await asyncio.wait_for(process.communicate(prompt), timeout)
+        except ExceptionGroup as group:
+            if group.subgroup(CodexError):
+                raise CodexError("Blocked Codex routing event") from None
+            raise
         except (TimeoutError, asyncio.CancelledError):
             if process.returncode is None:
                 process.kill()
@@ -281,10 +303,15 @@ class Codex:
     async def quota(self):
         async with self._quota_lock:
             if self._quota_cache is None or time.monotonic() - self._quota_cache[0] > 30:
-                try:
-                    result = await self.inspect(read_quota=True)
-                except CodexError:
-                    result = {}
+                for _ in range(2):
+                    try:
+                        result = await self.inspect(read_quota=True)
+                    except CodexError:
+                        result = {}
+                    if result.get("quota") or result.get("limit_reached"):
+                        break
+                if not result.get("quota"):
+                    return result
                 self._quota_cache = time.monotonic(), result
             return self._quota_cache[1]
 
@@ -295,7 +322,7 @@ class Codex:
             return
         self.slot_dir.mkdir(parents=True, exist_ok=True)
         while True:
-            for index in range(self.concurrency):
+            for index in range(min(3, self.concurrency)):
                 with (self.slot_dir / f"{index}.lock").open("a+b") as lease:
                     if lease.tell() == 0:
                         lease.write(b"1")
@@ -318,8 +345,28 @@ class Codex:
         # Backward-compatible diagnostic. Only the official provider limit stops calls.
         return []
 
+    def guard(self):
+        store = getattr(self.journal, "store", None)
+        if store and hasattr(store,"path") and (
+                (store.path.parent/"stop.flag").exists() or store.settings().get("halted")):
+            raise CodexError("STOP")
+
     async def run(self, task, prompt, schema, *, role_skills=(), images=()):
+        self.guard()
+        pending = asyncio.create_task(self._limited(task,prompt,schema,role_skills=role_skills,images=images))
+        try:
+            while not pending.done():
+                self.guard()
+                await asyncio.wait({pending}, timeout=.25)
+            return pending.result()
+        finally:
+            if not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+
+    async def _limited(self, task, prompt, schema, *, role_skills=(), images=()):
         async with self._slots, self.host_slot():
+            self.guard()
             if self._official_pause > time.time():
                 raise CodexLimitError("Официальный лимит Codex исчерпан", retry_at=self._official_pause, launched=False)
             try:
@@ -336,7 +383,7 @@ class Codex:
             root = Path(scratch)
             if not await self.check_login():
                 raise CodexError("Codex CLI не авторизован через ChatGPT")
-            quota = await self.inspect(read_quota=True) if search else await self.quota()
+            quota = await self.quota()
             if quota.get("subscription_only") is not True:
                 raise CodexLimitError("Subscription-only usage not verified", launched=False)
             blocked, reset = official_limit(quota)
@@ -373,14 +420,18 @@ class Codex:
             else:
                 trace = None
             token = _TRACE.set(trace)
+            audit = dict(requested_model=model,requested_effort=effort,actual_model=None,actual_effort=None)
+            route_token = _ROUTE.set(audit)
             try:
+                self.guard()
                 code, stdout, stderr = await self._invoke(args, cwd=scratch, timeout=self.timeout, prompt=prompt.encode("utf-8"))
             except BaseException:
                 if trace:
-                    trace(state="interrupted" if asyncio.current_task().cancelling() else "failed")
+                    trace(state="interrupted" if asyncio.current_task().cancelling() else "failed",usage=json.dumps(audit))
                 raise
             finally:
                 _TRACE.reset(token)
+                _ROUTE.reset(route_token)
             elapsed = time.monotonic() - started
             if code != 0 or not result.is_file():
                 if trace:
@@ -390,7 +441,7 @@ class Codex:
                 raise CodexError("Codex не вернул структурированный результат")
             usage = {}
             searches = []
-            urls = set()
+            urls = {}
             for line in stdout.splitlines():
                 try:
                     event = json.loads(line)
@@ -402,8 +453,9 @@ class Codex:
                 if (event.get("type") == "item.completed" and item.get("type") == "web_search"
                         and item.get("query") and item.get("results")):
                     searches.append(item.get("query"))
-                    urls.update(hit["url"] for hit in item["results"] if isinstance(hit,dict)
-                                and isinstance(hit.get("url"), str))
+                    for hit in item["results"]:
+                        if isinstance(hit,dict) and isinstance(hit.get("url"),str) and hit["url"].startswith("https://"):
+                            urls[hit["url"].split("#")[0]] = str(hit.get("snippet",""))[:800]
             if search and not searches:
                 if trace:
                     trace(state="failed")
@@ -420,9 +472,11 @@ class Codex:
                 raise CodexError("Схема результата Codex не совпадает")
             if search:
                 data["searches"] = searches
-                data["sources"] = [s for s in data["sources"] if s["url"] in urls]
+                quotes = {s["url"].split("#")[0]:s["quote"] for s in data["sources"]}
+                data["sources"] = [{"url":url,"quote":quotes.get(url,""),"snippet":snippet}
+                                   for url,snippet in urls.items()]
             if trace:
-                trace(result=json.dumps(data, ensure_ascii=False), usage=json.dumps(usage), state="done")
+                trace(result=json.dumps(data, ensure_ascii=False), usage=json.dumps({**usage,**audit}), state="done")
             return CodexResult(data, model, effort, elapsed, usage)
 
     async def analyze(self, projects):
