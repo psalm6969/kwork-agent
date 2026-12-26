@@ -43,6 +43,32 @@ def customer_examples(text, files, entry, keys):
     return examples
 
 
+def stdin_examples(brief, entry):
+    """Parse explicit paired labels, independently of the model's QA vectors."""
+    if not entry:
+        return []
+    exe = "node" if entry.endswith((".js",".mjs",".cjs")) else "python"
+    tests = []
+    pattern = (r"(?im)\b(?:stdin|ввод|вход(?:ные данные)?|input)\s*(?:[:=]|(?=[\x60\"]))\s*([^\n;]+?)"
+               r"\s*(?:[,;→]|->|=>)?\s*\b(?:stdout|вывод|выход(?:ные данные)?|output)\s*(?:[:=]|(?=[\x60\"]))\s*([^\n;]+)")
+    def literal(value):
+        value = value.strip().strip("\x60")
+        if value.startswith('"'):
+            try:
+                return json.loads(value)
+            except ValueError:
+                pass
+        return value.replace("\\n","\n")
+    for raw, answer in re.findall(pattern,brief):
+        stdin = literal(raw)
+        try:
+            expected = strict_json(answer.strip().strip("\x60"))
+        except ValueError:
+            expected = literal(answer)
+        tests.append(([exe,entry],stdin,expected))
+    return tests
+
+
 def derive(brief, files, *, node=False):
     """Extract fixed-file, JSON and HTTP constraints without inferring missing behavior."""
     text = " ".join(brief.split())
@@ -69,10 +95,14 @@ def derive(brief, files, *, node=False):
     entry = re.search(r"\bpython(?:3)?\s+([\w./-]+\.py)\b", text)
     if node and not entry:
         entry = re.search(r"\bnode\s+([\w./-]+\.js)\b", text)
+    name = entry[1] if entry else None
+    executables = [f for f in files if f.endswith((".py",".js",".mjs",".cjs"))]
+    if not name and len(executables)==1 and re.search(r"stdin|ввод|входные данные",brief,re.I):
+        name = executables[0]
     return {"protected": sorted(protected), "json_keys": keys, "endpoint": routes[0] if routes else None,
             "routes": routes, "flags": flags,
-            "examples": customer_examples(text, files, entry[1] if entry else None, keys),
-            "boundary": probes, "entry": entry[1] if entry else None,
+            "examples": customer_examples(text, files, name, keys) + stdin_examples(brief,name),
+            "boundary": probes, "entry": name,
             "refund": bool(re.search(r"\brefunds?\b|\bвозврат\w*", text, re.I)),
             "reject_id": bool(re.search(r"\b(?:invalid|malformed|bad|неверн\w*|некорректн\w*)\s+(?:ids?\b|идентификатор\w*)",
                                          text, re.I))}

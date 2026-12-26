@@ -12,6 +12,7 @@ from .platform import drain_thread
 from .privacy import has_credentials
 from . import project_qa, web_qa
 from .project_runtime import RASTER
+from .project_container import run_checked
 from .project_runtime import ProjectPython, edit, pack, unpack
 from .store import now
 from .wasm import GuestError
@@ -44,10 +45,19 @@ def check_result(run, expected):
         return json.dumps(project_qa.strict_json(run.out), sort_keys=True, allow_nan=False) == json.dumps(
             expected, sort_keys=True, allow_nan=False)
     except (ValueError, RecursionError):
-        return False
+        return isinstance(expected,str) and run.out.removesuffix("\n") == expected.removesuffix("\n")
 
 
 async def run_project(worker, oid, directory, brief, spec, hashes, inputs, report):
+    from .project_runtime import WIDE
+    token = WIDE.set(bool(getattr(worker,"universal",False) and worker.store.simulation))
+    try:
+        return await _project(worker,oid,directory,brief,spec,hashes,inputs,report)
+    finally:
+        WIDE.reset(token)
+
+
+async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
     from .intelligent import fingerprint_of
 
     orders, db = worker.orders, worker.store
@@ -89,12 +99,11 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
             if any(tree.get(n)!=t for n,t in original.items()):
                 raise OrderError("Pilot assets changed")
             instruction += " Extend the prior version, retaining existing functionality."
-    elif universal and spec.get("greenfield") is True:
+    elif universal and (spec.get("greenfield") is True or
+                        not spec.get("source") and not (directory/"input/project.zip").exists()):
         from .project_runtime import safe
         entry = re.search(r"\b(?:python3?|node)\s+([\w./-]+\.(?:py|js))\b", brief)
-        if not entry:
-            raise OrderError("New CLI project needs an agreed entry point for black-box QA")
-        original = {safe(entry[1]): ""}
+        original = {safe(entry[1]): ""} if entry else {}
         tree = {}
         contract = project_qa.derive(brief, original, node=True)
     else:
@@ -103,14 +112,14 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         archive = inputs.capture(source)
         captured["input/" + name] = archive.checksum
         original = tree = unpack(archive.data)
-        if not any(path.endswith((".py", ".js") if universal else ".py") for path in tree):
+        if not universal and not any(path.endswith(".py") for path in tree):
             raise OrderError("No Python entry point for independent project QA")
         contract = project_qa.derive(brief, original, node=universal)
     if runtime is None:
         runtime = worker.project_runtime = await drain_thread(lambda: ProjectPython(fuel=18_000_000_000))
     version = fingerprint_of(["project-v1", hashes, captured if web or universal else archive.checksum, runtime.tools, instruction])
     if universal:
-        version = fingerprint_of(["universal-v1", version, worker.public_topics.get(oid)])
+        version = fingerprint_of(["universal-v3", version, worker.public_topics.get(oid),worker.public_research])
     stop = db.path.parent / "stop.flag"
 
     def guard():
@@ -147,6 +156,8 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         qa_instruction = project_qa.INSTRUCTION
         if universal:
             qa_instruction = qa_instruction.replace("existing Python CLI file", "listed Python or Node CLI file")
+            qa_instruction += (" If no entry is specified choose a consistent safe Python or JS filename. "
+                               "For plain stdout give expected_json as a JSON string literal. Preserve input literally.")
         return await worker.ask("simple", qa_instruction, {"brief": brief, "source": original,
                                 "derived": contract}, project_qa.PLAN)
 
@@ -158,7 +169,15 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         if web:
             checks = review["criteria"]["cases"]
         else:
-            checks = project_qa.compile_plan(review["criteria"], original, node=universal)
+            if universal and not contract["entry"]:
+                from .project_runtime import safe
+                names = {safe(c["entry"]) for c in review["criteria"]["cases"]}
+                if len(names)!=1:
+                    raise OrderError("Ambiguous QA interface")
+                contract["entry"] = next(iter(names))
+                contract["examples"].extend(project_qa.stdin_examples(brief,contract["entry"]))
+            listed = {**original,contract["entry"]:""} if universal else original
+            checks = project_qa.compile_plan(review["criteria"], listed, node=universal)
             checks = project_qa.check_coverage(checks, contract)
         criteria = [c["criterion"] for c in review["criteria"]["cases"]]
     else:
@@ -174,7 +193,8 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         if universal:
             from .universal import develop as orchestrate
             return await orchestrate(worker, key, brief, tree,
-                {"last":feedback,"selectors":payload.get("selectors",[]),"instructions":instruction},
+                {"last":feedback,"entry":contract.get("entry"),"selectors":payload.get("selectors",[]),
+                 "instructions":instruction.removeprefix(INSTRUCTION)},
                 guard, public_topic=worker.public_topics.get(oid))
         return await worker.task(oid, "Developer", turn, "Edit project", payload,
                                  lambda: worker.ask("execution", instruction, {**payload, "plan": ctx["plan"]}, PATCH),
@@ -184,7 +204,7 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         log = []
         for cmd in commands:
             guard()
-            run = await drain_thread(runtime.run_command, candidate, cmd["argv"], cmd["stdin"])
+            run = await run_checked(runtime,candidate,cmd["argv"],cmd["stdin"],guard)
             log.append({"argv": cmd["argv"], "exit": run.code,
                         "out": run.out[:1500], "err": run.err[-1500:]})
             if run.code:
@@ -196,16 +216,17 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         if any(row["exit"] for row in ctx["commands"]):
             return {"passed": False, "error": "command failed"}
         # Reopen the exact distribution, with fresh instances for each hidden check.
-        distribution = unpack(data, web=web)
+        distribution = unpack(data, web=web,evidence=workbook)
         for name in set(getattr(runtime, "protected", ())).union(contract["protected"]):
             if name in original and distribution.get(name) != original[name]:
                 return {"passed": False, "error": "Protected source changed"}
         if web:
-            return await web_qa.review(worker,runtime,distribution,checks,guard,quota_guard,brief,directory,sha(data))
+            from .universal import guarded
+            return await guarded(web_qa.review(worker,runtime,distribution,checks,guard,quota_guard,brief,directory,sha(data)),guard)
         results = []
         for argv, stdin, expected in checks:
             guard()
-            run = await drain_thread(runtime.run_command, distribution, argv, stdin)
+            run = await run_checked(runtime,distribution,argv,stdin,guard)
             applies = project_qa.applies(contract, argv)
             results.append(check_result(run, expected) and (
                 not applies or project_qa.matches_schema(contract["json_keys"], expected)))
@@ -227,11 +248,15 @@ async def run_project(worker, oid, directory, brief, spec, hashes, inputs, repor
         try:
             candidate = edit(tree, proposal["edits"])
             commands = proposal["commands"]
-            if not 1 <= len(commands) <= 3 or any(not isinstance(c["argv"], list) or
+            if not 1 <= len(commands) <= (16 if universal else 3) or any(not isinstance(c["argv"], list) or
                     not all(isinstance(x, str) for x in c["argv"]) or not isinstance(c["stdin"], str)
                     for c in commands):
                 raise GuestError("Invalid commands")
-            data = pack(candidate)
+            workbook = None
+            if universal and proposal.get("evidence"):
+                from .discovery import evidence_workbook
+                workbook = evidence_workbook(proposal["evidence"])
+            data = pack(candidate,evidence=workbook)
             result = await worker.dag.execute(key + "/validation/" + uuid4().hex, [
                 Node("commands", "Developer", execute, context={"archive": sha(data)}),
                 Node("acceptance", "QA", qa, ("commands",), context={"brief": brief, "policy": fingerprint_of(checks)}),
