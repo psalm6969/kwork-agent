@@ -31,6 +31,9 @@ def capabilities(agency):
 
 
 def unsupported_stack(text):
+    # A ban on macros in an output workbook does not request VBA.
+    text = re.sub(r"\bбез\s+(?:(?:объединений|скрытых строк|формул|ссылок|внешних подключений)\s*,\s*)*макросов\b",
+                  "",text,flags=re.I)
     return re.search(r"\b(?:vba|xlsm|dax|pandas|openpyxl|selenium|playwright|node\.?js|npm|django|flask)\b|макрос", text, re.I)
 
 

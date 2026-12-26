@@ -135,6 +135,8 @@ def test_directory_without_seeds(tmp_path,monkeypatch):
     spec=execution_spec(agency,"Реестр организаций в Excel",[])
     assert spec["seeds"]==[DIRECTORY]
     assert not execution_spec(agency,"Очистить Excel",[])
+    assert execution_spec(agency,"Excel список компаний. Без формул, скрытых строк, макросов.",[])
+    assert not execution_spec(agency,"Excel список компаний. Без формул, нужен макрос.",[])
     calls=[]
     def response(self,url):
         calls.append(url)
