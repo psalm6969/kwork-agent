@@ -229,8 +229,10 @@ class PublicResearch:
                 path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
                 connection.request("GET", path, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
                 with connection.getresponse() as response:
-                    content = response.read(MAX_PAGE + 1)
-                    if len(content) > MAX_PAGE or response.getheader("Content-Encoding", "identity") != "identity":
+                    # Large public manuals may use a separate bounded budget. Keep robots and batch defaults.
+                    limit = MAX_PAGE if parsed.path == "/robots.txt" else min(8<<20,getattr(self,"page_budget",MAX_PAGE))
+                    content = response.read(limit + 1)
+                    if len(content) > limit or response.getheader("Content-Encoding", "identity") != "identity":
                         raise ResearchError("Ответ источника слишком большой или использует неподдерживаемое сжатие")
                     return response.status, response.getheader("Content-Type", ""), content
             finally:
