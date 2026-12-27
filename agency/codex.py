@@ -16,7 +16,7 @@ import time
 
 _TRACE = ContextVar("codex_process_trace", default=None)
 _ROUTE = ContextVar("codex_route", default=None)
-CODEX_SLOTS = Path(__file__).resolve().parents[1] / "state" / "runtime" / "codex-slots"
+CODEX_SLOTS = Path.home() / ".kwork-agency" / "codex-slots"
 
 
 def utc_stamp():

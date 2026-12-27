@@ -42,6 +42,16 @@ def escalation(job, feedback):
     # Require a substantive explanation plus independently observable scope or prior failure.
     hard = len(job["paths"]) > 1 or bool(job["depends"])
     retry = bool(feedback.get("last"))
+    if tier == 6:
+        # A plan cannot manufacture evidence of an actual failed run in the supervisor.
+        if "last" in feedback:
+            last = feedback["last"]
+            failed = last.get("failure") if isinstance(last,dict) else None
+            affected = [p for p in job["paths"] if p.casefold() in reason]
+            if not failed or len(affected)<2 or str(failed).casefold() not in reason:
+                return False
+        if not re.search(r"concurrent|transaction|race condition|atomic|deadlock|locking|конкурент|транзакц|блокиров|атомар",reason):
+            return False
     risk = re.search("risk|loss|corrupt|uncertain|ambig|failure|integrity|race|риск|потер|искаж|неяс|неопредел|ошиб|целост",reason)
     return bool((hard or retry) and risk and len(words) >= (10 if tier==6 else 6))
 
@@ -130,6 +140,9 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                 "(workers=[]) unless splitting is useful. Otherwise assign non-overlapping exact file paths, "
                 "zero-based dependency indices, specialty, lowest sufficient tier index and complexity rationale. "
                 "Explain complexity and risks in detail for tiers above 2. Reserve tiers 5-6 for complex multi-file or dependent high risk work. Max 8 workers."}, PLAN), guard)
+            for job in result["workers"]:
+                if job["tier"] == 6 and not escalation(job,feedback):
+                    job["tier"] = 3
             validate_plan(result,feedback)
             return result
 
