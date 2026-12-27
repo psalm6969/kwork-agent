@@ -71,6 +71,15 @@ def source_text(name, text):
         return text
     if name.endswith(".svg"):
         svg(text)
+    if name.endswith((".css",".html")):
+        # Disambiguate CSS declaration starts in the scan copy only. Retain every value and key.
+        def declarations(css):
+            return re.sub(r"\{(?=\s*[a-zA-Z][\w-]*\s*:)", "{/**/", css)
+        scan = declarations(text) if name.endswith(".css") else re.sub(
+            r"(?is)<style\b[^>]*>.*?</style\s*>", lambda m: declarations(m[0]), text)
+        if not has_credentials(scan):
+            return text
+        raise GuestError("Project requires private review")
     if not has_credentials(text):
         return text
     error = GuestError("Project requires private review")

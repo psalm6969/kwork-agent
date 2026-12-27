@@ -15,7 +15,9 @@ def capabilities(agency):
     from .wasm import PythonGuest, RELEASE, MAX_INPUT, MAX_OUTPUT
     wasi = isinstance(guest, PythonGuest)
     return {
-        "Universal Developer": "Только технические испытания в симуляции. Не обещать заказчику автономный поиск или произвольный стек.",
+        "Universal Developer": ("Симуляция: локальный CLI Python/Node, stdin/stdout, проверяемые примеры и пересчёт в Docker."
+                                if getattr(specialist,"universal",False) and getattr(agency,"container_ready",False)
+                                else "Недоступен. Не обещать автономный поиск или произвольный стек."),
         "подтверждено": ["CSV, JSON, проверка таблиц Excel средствами Python",
                          "многофайловые Python-проекты, тесты и правки в изоляции"],
         "поиск": "HTTPS по разрешённому каталогу, таблицы и JSON-LD" if getattr(agency,"research_seeds",()) else "Поиск юрлиц по GLEIF (LEI). Не подтверждает ИНН, услуги и данные ЕГРЮЛ.",
@@ -43,6 +45,9 @@ WEB = re.compile(r"лендинг|ленд[иі]нг|landing page|html|веб[- 
 
 def supports_offer(agency, text):
     from .engine import supported_for_auto
+    if universal_cli(agency,text):
+        limits = resources(agency)
+        return bool(limits["free_slots"] and limits["headroom_pct"] and min(limits["headroom_pct"].values())>0)
     if unsupported_stack(text):
         return False
     registry = capabilities(agency)
@@ -59,9 +64,26 @@ def supports_offer(agency, text):
 REGISTER = re.compile(r"организац|компани[йия]|юр(?:идическ|\s*лиц)|поставщик|предприяти|compan(?:y|ies)|suppliers?|organizations?",re.I)
 
 
+def universal_cli(agency,text):
+    runtime = getattr(agency,"intelligent",None)
+    if not (getattr(runtime,"universal",False) and agency.store.simulation
+            and getattr(agency,"container_ready",False) and getattr(runtime,"model",None)
+            and agency.store.settings()["mode"]=="sandbox"):
+        return False
+    lower = re.sub(r"\bnode\.?js\b","",text,flags=re.I)
+    return (not unsupported_stack(lower) and not re.search(r"hosting|хостинг|деплой|telegram|внешн|api\b|сервер",text,re.I)
+            and bool(re.search(r"\bcli\b|stdin|командн\w+ строк",text,re.I))
+            and bool(re.search(r"stdout|json|вывод|print",text,re.I)))
+
+
 def execution_spec(agency, brief, names):
     from .intelligent import MARK
     from .kwork_exchange import allowed_file
+    if universal_cli(agency,brief):
+        if not names:
+            return {"kind":"technical_project","greenfield":True}
+        if len(names)==1 and names[0].lower().endswith(".zip") and allowed_file(names[0]):
+            return {"kind":"technical_project","source":names[0]}
     if (WEB.search(brief) and not unsupported_stack(brief) and agency.intelligent
             and agency.store.settings()["mode"] in {"sandbox","full_auto","semi_auto"}
             and capabilities(agency)["Docker"]["проверенный образ доступен"]

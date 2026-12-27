@@ -155,16 +155,15 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
             return await worker.ask("simple", web_qa.PROMPT, {"brief":brief}, web_qa.PLAN)
         qa_instruction = project_qa.INSTRUCTION
         if universal:
-            qa_instruction = qa_instruction.replace("existing Python CLI file", "listed Python or Node CLI file")
-            qa_instruction += (" If no entry is specified choose a consistent safe Python or JS filename. "
-                               "For plain stdout give expected_json as a JSON string literal. Preserve input literally.")
+            return await project_qa.reviewed_plan(worker,brief,original,contract,guard)
         return await worker.ask("simple", qa_instruction, {"brief": brief, "source": original,
                                 "derived": contract}, project_qa.PLAN)
 
     criteria = []
     if not checks:
         guard()
-        review = await worker.dag.execute(f"{oid}/project/{version}/criteria-v2", [
+        revision = "oracle-v1" if universal and not web else "criteria-v2"
+        review = await worker.dag.execute(f"{oid}/project/{version}/{revision}", [
             Node("criteria", "QA", acceptance, context={"brief": brief, "contract": contract})])
         if web:
             checks = review["criteria"]["cases"]
@@ -178,7 +177,7 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
                 contract["examples"].extend(project_qa.stdin_examples(brief,contract["entry"]))
             listed = {**original,contract["entry"]:""} if universal else original
             checks = project_qa.compile_plan(review["criteria"], listed, node=universal)
-            checks = project_qa.check_coverage(checks, contract)
+            checks = project_qa.check_coverage(checks, contract, recalculated=universal)
         criteria = [c["criterion"] for c in review["criteria"]["cases"]]
     else:
         checks = project_qa.with_examples(checks, contract)
