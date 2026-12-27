@@ -3,6 +3,7 @@ import asyncio
 import base64
 import json
 from urllib.parse import urlsplit
+import re
 
 from . import web_qa
 from .codex import CodexError, CodexLimitError, object_schema
@@ -46,6 +47,8 @@ class Toolbox:
         self.reader = PublicResearch(set())
         self.reader.page_budget = 8<<20
         self.hits, self.evidence = {}, {}
+        self.pages, self.queries = {}, {}
+        self.search_count = 0
         self.specs = [
             tool("terminal","Run POSIX shell in persistent /work. Inspect or edit files, build and test. "
                  "No network. Use head, tail or sed for long output. Keep deliverables only.",{"command":TEXT}),
@@ -54,6 +57,8 @@ class Toolbox:
         if public or topic:
             self.specs += [
                 tool("search","Live public Web Search. Reformulate on errors. Never include private data.",{"query":TEXT}),
+                tool("find","Read short passages around a keyword in up to 8 search URLs. Use page for more.",{
+                    "urls":{"type":"array","items":TEXT},"term":TEXT}),
                 tool("page","Read a discovered URL. Pass exact public quote to record evidence, empty to inspect.",
                      {"url":TEXT,"quote":TEXT,"offset":{"type":"integer"}})]
 
@@ -165,21 +170,74 @@ class Toolbox:
         if name == "search":
             if self.fixed_query and args["query"] != self.fixed_query:
                 raise GuestError("Private project: only the cleared suggested_topic is allowed")
+            key = " ".join(args["query"].lower().split())
+            if key in self.queries:
+                return self.queries[key]
+            if self.search_count >= 6:
+                raise GuestError("Search budget exhausted. Report shortfall")
+            self.search_count += 1
             data = await discover(self.model,args["query"])
             self.hits.update({r["url"]:r for r in data["sources"]})
             self.reader.hosts = frozenset(urlsplit(url).hostname for url in self.hits)
-            return json.dumps(data,ensure_ascii=False)[:48000]
+            compact = [{"url":r["url"],"excerpt":r["snippet"][:150]} for r in data["sources"][:16]]
+            result = json.dumps(compact,ensure_ascii=False)
+            if compact:
+                self.queries[key] = result
+            return result
+        if name == "find":
+            async def find(url):
+                try:
+                    await self.invoke("page",dict(url=url,offset=0,quote=""))
+                    text,_ = self.pages[url]
+                    positions = [m.start() for m in re.finditer(re.escape(args["term"][:80]),text,re.I)][:3]
+                    return [text[max(0,i-155):i+165] for i in positions] or [text[:350]]
+                except (ResearchError, GuestError, OSError, KeyError, ValueError):
+                    return "Unavailable. Select alternative."
+            urls = list(dict.fromkeys(args["urls"][:8]))
+            return json.dumps(dict(zip(urls,await asyncio.gather(*(find(u) for u in urls)))),ensure_ascii=False)
         url = args["url"]
         if url not in self.hits:
             raise GuestError("Use a search result URL")
-        _,digest,raw = await asyncio.to_thread(self.reader.fetch,url)
-        text = extract(raw)
+        if url not in self.pages:
+            _,digest,raw = await asyncio.to_thread(self.reader.fetch,url)
+            text = await asyncio.to_thread(extract,raw)
+            while self.pages and sum(len(p[0]) for p in self.pages.values())+len(text)>12_000_000:
+                del self.pages[next(iter(self.pages))]
+            self.pages[url] = text,digest
+        text,digest = self.pages[url]
         off = max(0,int(args["offset"]))
         quote = " ".join(args["quote"].split())
         match = 16 <= len(quote)<=2000 and quote in text
         if match:
             self.evidence[url] = {"quote":quote,"sha256":digest}
-        return json.dumps(dict(verified=match,text=text[off:off+12000],length=len(text)),ensure_ascii=False)
+        if match:
+            return "Verified exact quote."
+        if quote:
+            pos = text.casefold().find(quote[:32].casefold())
+            if pos >= 0:
+                off = max(0,pos-120)
+        return json.dumps(dict(verified=False,text=text[off:off+1300],offset=off,length=len(text)),ensure_ascii=False)
+
+    def confirmed(self, rows):
+        """Only literal, entity-bound claims. Do not silently accept richer paraphrases."""
+        kept,seen = [],set()
+        for row in rows:
+            name,fact,url = (row[k].strip() for k in ("name","fact","url"))
+            key = re.sub(r"\W+","",name.casefold())
+            if len(key)<5 or key in seen or url not in self.pages or not 16<=len(fact)<=600:
+                continue
+            text,digest = self.pages[url]
+            # Keep the whole extract, including negations and qualifiers, not a matching substring.
+            if not re.match(r'^[«"“]?'+re.escape(name)+r"(?!\w)",fact,re.I):
+                continue
+            if not re.search(r"(?:^|[.!?]\s+)"+re.escape(fact)+r"(?=\s|$)",text) or fact[-1] not in ".!?":
+                continue
+            if re.search(r"[!?]\s+|\.\s+[А-ЯA-Z][а-яa-z]{2}",fact):
+                continue
+            seen.add(key)
+            kept.append(dict(name=name,fact=fact,url=url,sha256=digest))
+            self.evidence[url] = dict(quote=fact,sha256=digest)
+        return kept
 
     async def call(self, name, args):
         self.check_runtime()

@@ -151,6 +151,9 @@ class Session:
                 routing_event(response["turn"],self.audit)
                 result = await self.receive(True)
                 self.guard()
+                if self.tools and "rows" in result and isinstance(result["rows"],list):
+                    rows = self.tools.confirmed(result["rows"])
+                    result = {"rows":rows,"excluded":len(result["rows"])-len(rows)}
                 update(result=json.dumps(result))
                 state = "done"
                 return result
