@@ -223,6 +223,8 @@ def install(base_temp=None):
     def offline_fetcher(*args, **kwargs):
         raise ResearchError("Offline test: Research network disabled")
     PublicResearch._external = offline_fetcher
+    from agency import yandex_transport
+    yandex_transport.read = offline_fetcher
     _sync_browser(roots)
     _async_browser(roots)
     _installed = True

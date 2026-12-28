@@ -183,11 +183,13 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                     session = await session_factory()
                     recovered = {}
                     if public and step == 0 and box.queries:
+                        recovered["saved_pages"] = sorted(box.archive.saved_urls())[:32]
                         recovered["saved_searches"] = [
                             {"query":query,"hits":json.loads(value)[:8]}
-                            for query,value in list(box.queries.items())[-4:] if not query.startswith("links:")]
+                            for query,value in [(k,v) for k,v in box.queries.items()
+                                                if not k.startswith("links:")][-4:]]
                         recovered["resume"] = ("These are earlier tool results for this order. "
-                                               "Reuse relevant URLs with page/find before searching again. "
+                                               "Read saved_pages first with page/find. Use cached URLs before new searches. "
                                                "Snippets are unverified and cannot prove a claim.")
                     action = await guarded(session.ask({**context,**recovered,"files":public_tree(current),"plan":plan,
                         "assignment":job,"previous":history[-2:],

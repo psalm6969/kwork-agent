@@ -225,6 +225,10 @@ class PublicResearch:
             raise ResearchError("Research paused")
         self.http_attempts += 1
         if os.name == "nt":
+            from .yandex_transport import ZONES, read
+            if host.endswith(ZONES):
+                limit = MAX_PAGE if parsed.path=="/robots.txt" else min(8<<20,getattr(self,"page_budget",MAX_PAGE))
+                return read(url,self._address(host),limit)
             return self._external(url)
         return self._download(parsed)
 
@@ -250,13 +254,20 @@ class PublicResearch:
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             raise ResearchError(f"Research fetcher: {type(exc).__name__}") from None
 
+    @staticmethod
+    def _address(host):
+        try:
+            addresses = socket.getaddrinfo(host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ResearchError(f"DNS: {type(exc).__name__}") from None
+        candidates = sorted({result[4][0] for result in addresses})
+        if not candidates or any(not ipaddress.ip_address(ip).is_global for ip in candidates):
+            raise ResearchError("Разрешены только публичные адреса источника")
+        return candidates[0]
+
     def _download(self, parsed):
         try:
-            addresses = socket.getaddrinfo(parsed.hostname, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
-            candidates = sorted({result[4][0] for result in addresses})
-            if not candidates or any(not ipaddress.ip_address(ip).is_global for ip in candidates):
-                raise ResearchError("Разрешены только публичные адреса источника")
-            connection = PinnedHTTPS(parsed.hostname, candidates[0])
+            connection = PinnedHTTPS(parsed.hostname, self._address(parsed.hostname))
             try:
                 path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
                 connection.request("GET", path, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"})
@@ -269,6 +280,8 @@ class PublicResearch:
                     return response.status, response.getheader("Content-Type", ""), content
             finally:
                 connection.close()
+        except ssl.SSLCertVerificationError as exc:
+            raise ResearchError(f"Источник недоступен (SSLCertVerificationError: {exc.verify_code}, {exc.verify_message})") from None
         except (OSError, http.client.HTTPException) as exc:
             raise ResearchError(f"Источник недоступен ({type(exc).__name__})") from None
 

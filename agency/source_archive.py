@@ -43,6 +43,10 @@ class SourceArchive:
                        (self.scope,url,day,sha256(raw).hexdigest(),raw))
         return self.read(url)
 
+    def saved_urls(self):
+        return [r["url"] for r in self.store.query("SELECT url FROM public_sources WHERE scope=? AND day=?",
+                                                   (self.scope,date.today().isoformat()))]
+
     def read(self, url):
         rows = self.store.query("SELECT body,digest FROM public_sources WHERE scope=? AND url=? AND day=?",
                                 (self.scope,url,date.today().isoformat()))

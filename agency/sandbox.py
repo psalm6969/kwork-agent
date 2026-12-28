@@ -558,7 +558,8 @@ class SandboxRun:
             from .wasm import PythonGuest
             technical = case.kind == "technical_project"
             self.market.runtime = ContainerProject(IMAGE, wsl=True) if technical or universal else None
-            provider = model or Codex(ROOT / "skills", timeout=240, slot_dir=CODEX_SLOTS)
+            provider = model or Codex(ROOT / "skills", timeout=540 if universal and self.market.public else 240,
+                                      slot_dir=CODEX_SLOTS)
             checks = {}
             if technical and not self.market.public:
                 from .sandbox_buyer_checks import vectors
@@ -1060,6 +1061,33 @@ class SandboxRun:
             self.market.exchange_message(db,f"confirmed-{revision}",change["body"],"outbound")
         return True
 
+    def resume_timed_out_pilot(self):
+        if not getattr(self,"execution_eval",False) or not self.store.simulation or not self.market.public:
+            raise OrderError("Only a public execution pilot may resume")
+        state = self.market.state()
+        if state["stage"]!="needs_review" or state["revision"]!=0 or self.agency.stopped():
+            raise OrderError("Pilot unavailable for retry")
+        if not self.agency.container_ready or self.store.settings()["mode"]!="sandbox":
+            raise OrderError("Execution environment not ready")
+        oid = self.market.order_key(0)
+        failed = self.store.query("""SELECT state,error,started_at,ended_at FROM dag_runs
+            WHERE workflow LIKE ? ORDER BY rowid DESC LIMIT 1""",(oid+"/universal/%",))
+        if not failed or failed[0]["state"]!="failed" or failed[0]["error"]:
+            raise OrderError("No interrupted Developer turn")
+        last = self.store.query("""SELECT state,started_at,ended_at FROM codex_runs
+            ORDER BY rowid DESC LIMIT 1""")
+        if not last or last[0]["state"]!="interrupted" or not last[0]["ended_at"]:
+            raise OrderError("Missing interrupted turn")
+        elapsed = (datetime.fromisoformat(last[0]["ended_at"])-datetime.fromisoformat(last[0]["started_at"])).total_seconds()
+        if elapsed<235 or self.store.query("SELECT 1 FROM events WHERE label='pilot_timeout_retry'"):
+            raise OrderError("No eligible timeout or retry already used")
+        if self.store.query("SELECT 1 FROM sandbox_deliveries") or not self.public_event("execution-authorized"):
+            raise OrderError("Pilot no longer pending")
+        if not self.agency.enqueue_order(oid):
+            raise OrderError("Pilot queue unavailable")
+        self.store.event("pilot_timeout_retry",oid)
+        self.market.change("queued","Продолжение пилота после таймаута Developer",revision=0)
+
     async def prepare_execution(self):
         from .engine import eligible
         from .privacy import has_credentials
@@ -1490,6 +1518,7 @@ def cli():
     batch.add_argument("--pilot-only",action="store_true")
     batch.add_argument("--eval-mode",choices=["COMMERCIAL_EVAL","EXECUTION_EVAL"],default="COMMERCIAL_EVAL")
     batch.add_argument("--assess-only",action="store_true")
+    batch.add_argument("--resume-timeout",action="store_true")
     batch.add_argument("--consult",action="store_true",help="Однократная консультация при неопределённой выполнимости")
     batch.add_argument("--public", action="store_true", help="Публичные объявления work/<id>/public.json до согласования")
     trial = sub.add_parser("trial", help="Запустить или продолжить незнакомый заказ в Sandbox")
@@ -1567,6 +1596,8 @@ def cli():
                                          buyer_review=buyer_review(root) if args.buyer_review else None)
             if args.pilot_only and (not args.buyer_review or len(run.buyers)!=1 or not run.case.pilot):
                 parser.error("Expected a single pilot with independent review")
+            if args.resume_timeout:
+                run.resume_timed_out_pilot()
             if args.consult and not (args.assess_only and args.universal and len(run.buyers)==1):
                 parser.error("Consultation requires one public Universal assessment")
             result = asyncio.run(run.run_market(steps=args.steps,pilot_only=args.pilot_only,

@@ -39,6 +39,32 @@ def test_transient_quota_read(monkeypatch):
     assert asyncio.run(model.quota())["subscription_only"] and len(calls)==3
 
 
+def test_yandex_transport(monkeypatch):
+    import socket
+    from agency import research,yandex_transport
+    from agency.research import PublicResearch,ResearchError
+    hosts={"example.ru","example.su","example.org","kwork.ru"}
+    reader=PublicResearch(hosts)
+    calls=[]
+    monkeypatch.setattr(research,"os",SimpleNamespace(name="nt"))
+    monkeypatch.setattr(research.time,"sleep",lambda _:None)
+    monkeypatch.setattr(socket,"getaddrinfo",lambda *a,**kw:[(0,0,0,0,("8.8.8.8",443))])
+    def read(url,ip,limit):
+        calls.append((url,ip,limit))
+        return 200,"text/html",b"User-agent: *\nDisallow: /private" if url.endswith("robots.txt") else b"<p>ok</p>"
+    monkeypatch.setattr(yandex_transport,"read",read)
+    monkeypatch.setattr(reader,"_external",lambda url:pytest.fail("Wrong transport"))
+    reader.fetch("https://example.ru/index")
+    assert [c[0] for c in calls]==["https://example.ru/robots.txt","https://example.ru/index"]
+    for url in ("https://example.ru/private","https://kwork.ru/","http://example.su/"):
+        with pytest.raises(ResearchError):
+            reader.fetch(url)
+    monkeypatch.setattr(socket,"getaddrinfo",lambda *a,**kw:[(0,0,0,0,("127.0.0.1",443))])
+    with pytest.raises(ResearchError):
+        reader.fetch("https://example.su/")
+    assert len(calls)==2
+
+
 def test_commercial_decisions(tmp_path):
     from agency.assessment import decision, resources
     from agency.platform import Project
