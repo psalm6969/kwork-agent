@@ -1070,12 +1070,12 @@ class SandboxRun:
         if not self.agency.container_ready or self.store.settings()["mode"]!="sandbox":
             raise OrderError("Execution environment not ready")
         oid = self.market.order_key(0)
-        failed = self.store.query("""SELECT state,error,started_at,ended_at FROM dag_runs
+        failed = self.store.query("""SELECT id,state,error,started_at,ended_at FROM dag_runs
             WHERE workflow LIKE ? ORDER BY rowid DESC LIMIT 1""",(oid+"/universal/%",))
         if not failed or failed[0]["state"]!="failed" or failed[0]["error"]:
             raise OrderError("No interrupted Developer turn")
         last = self.store.query("""SELECT state,started_at,ended_at FROM codex_runs
-            ORDER BY rowid DESC LIMIT 1""")
+            WHERE task_run=? AND state='interrupted' ORDER BY rowid DESC LIMIT 1""",(failed[0]["id"],))
         if not last or last[0]["state"]!="interrupted" or not last[0]["ended_at"]:
             raise OrderError("Missing interrupted turn")
         elapsed = (datetime.fromisoformat(last[0]["ended_at"])-datetime.fromisoformat(last[0]["started_at"])).total_seconds()
