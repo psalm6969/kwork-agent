@@ -39,6 +39,33 @@ def test_transient_quota_read(monkeypatch):
     assert asyncio.run(model.quota())["subscription_only"] and len(calls)==3
 
 
+def test_rpc_failure_is_not_an_official_limit(tmp_path,monkeypatch):
+    from agency.engine import Agency
+    from agency.codex import CodexError,QuotaReadError,CodexLimitError
+    from datetime import datetime,timezone
+    model=Codex("skills")
+    async def inspect(**kwargs):
+        raise CodexError("Service unreachable")
+    async def login():
+        return True
+    async def pause(seconds):
+        assert seconds in (1,2)
+    monkeypatch.setattr(model,"inspect",inspect)
+    monkeypatch.setattr(model,"check_login",login)
+    monkeypatch.setattr(asyncio,"sleep",pause)
+    monkeypatch.setattr(model,"_invoke",lambda *a,**kw:pytest.fail("Unexpected inference"))
+    with pytest.raises(QuotaReadError) as error:
+        asyncio.run(model.run("simple","test",{}))
+    assert not error.value.launched
+    db=Store(tmp_path/"test.db",simulation=True)
+    agent=Agency(db,[],codex=model)
+    start=datetime.now(timezone.utc)
+    short=datetime.fromisoformat(agent.defer_quota(error.value))
+    assert 19 <= (short-start).total_seconds() <= 22
+    long=agent.defer_quota(CodexLimitError("Provider limit",retry_at=start.timestamp()+3600))
+    assert agent.defer_quota(QuotaReadError())==long
+
+
 def test_yandex_transport(monkeypatch):
     import socket
     from agency import research,yandex_transport

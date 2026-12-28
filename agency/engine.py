@@ -8,7 +8,7 @@ from time import perf_counter
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from .codex import Codex, CodexError, CodexLimitError, route
+from .codex import Codex, CodexError, CodexLimitError, QuotaReadError, route
 from .dag import RolePaused, RuntimeJournal, TaskDAG, Node
 from .assessment import capabilities, resources, economics, PRIVATE
 from .platform import OrderPlatform, PlatformError, access_restricted, Project, Proposal, drain_thread
@@ -315,6 +315,11 @@ class Agency:
 
     def defer_quota(self, exc):
         current = datetime.now(timezone.utc)
+        if isinstance(exc, QuotaReadError):
+            later = max((current+timedelta(seconds=20)).isoformat(timespec="microseconds"),
+                        self.store.settings()["ai_paused_until"])
+            self.store.update(ai_paused_until=later)
+            return later
         reset = datetime.fromtimestamp(exc.retry_at, timezone.utc) if exc.retry_at else current + timedelta(minutes=60 if exc.launched else 10)
         later = max(reset, current + timedelta(minutes=10)).isoformat(timespec="microseconds")
         later = max(later, self.store.settings()["ai_paused_until"])
@@ -367,7 +372,10 @@ class Agency:
         except CodexLimitError as exc:
             later = self.defer_quota(exc)
             self.store.finish(task["id"], "pending", "Ожидание доступности Codex", later)
-            self.store.event("Лимит Codex", "Очередь сохранена. Проверка доступности после паузы.")
+            if isinstance(exc,QuotaReadError):
+                self.store.event("Связь с Codex", "Чтение квоты не удалось. Повтор через 20 секунд.")
+            else:
+                self.store.event("Лимит Codex", "Очередь сохранена. Проверка доступности после паузы.")
         except RolePaused as exc:
             later = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat(timespec="microseconds")
             self.store.finish(task["id"], "pending", str(exc), later)
@@ -515,7 +523,9 @@ class Agency:
 
     async def _assess(self, details):
         if getattr(self.codex, "_quota_cache", False) is None:
-            await self.codex.quota()
+            quota = await self.codex.quota()
+            if quota.get("read_error"):
+                raise QuotaReadError()
         redact = pilot_text if self.live else mask
         payload = [
             {"project_id": key, "title": redact(p.title)[:180],

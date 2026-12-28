@@ -44,7 +44,15 @@ class Session:
                 # A pending tool response suspends inference. Release capacity before nested search.
                 if data["tool"] == "search":
                     await self.lease.aclose()
-                result = await self.tools.call(data["tool"], data["arguments"])
+                from .codex import QuotaReadError
+                try:
+                    result = await self.tools.call(data["tool"], data["arguments"])
+                except QuotaReadError:
+                    if data["tool"]!="search":
+                        raise
+                    result = {"success":False,"contentItems":[{"type":"inputText","text":
+                        "Search unavailable due to a temporary subscription check error. Use saved public hits or "
+                        "report the shortfall. Do not repeat this search in this turn."}]}
                 if data["tool"] == "search":
                     await self.reserve()
                 self.guard()
@@ -130,6 +138,9 @@ class Session:
             if model._official_pause > time.time():
                 raise CodexLimitError("Provider paused", retry_at=model._official_pause, launched=False)
             quota = await model.quota()
+            if quota.get("read_error"):
+                from .codex import QuotaReadError
+                raise QuotaReadError()
             if not quota.get("quota"):
                 quota = await model.inspect(read_quota=True)
             blocked, reset = official_limit(quota)

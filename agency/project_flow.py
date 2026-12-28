@@ -100,6 +100,9 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
             if getattr(worker.model.journal, "store", None) is not db:
                 raise OrderError("Project requires an isolated run journal")
             quota = await worker.model.quota()
+            if quota.get("read_error"):
+                from .codex import QuotaReadError
+                raise QuotaReadError()
             blocked, reset = official_limit(quota)
             if (blocked or not quota.get("quota") or quota.get("limit_reached") is not False
                     or db.settings()["ai_paused_until"] > now()):

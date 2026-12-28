@@ -34,6 +34,12 @@ class CodexLimitError(CodexError):
         self.launched = launched
 
 
+class QuotaReadError(CodexLimitError):
+    """No confirmed subscription snapshot. A failed read does not imply exhaustion."""
+    def __init__(self):
+        super().__init__("Не получен ответ сервиса лимитов Codex", launched=False)
+
+
 @dataclass(frozen=True)
 class CodexResult:
     data: dict
@@ -326,7 +332,7 @@ class Codex:
                     try:
                         result = await self.inspect(read_quota=True)
                     except CodexError:
-                        result = {}
+                        result = {"read_error":True}
                         if attempt < 2:
                             await asyncio.sleep(1+attempt)
                     if result.get("quota") or result.get("limit_reached"):
@@ -405,6 +411,8 @@ class Codex:
             if not await self.check_login():
                 raise CodexError("Codex CLI не авторизован через ChatGPT")
             quota = await self.quota()
+            if quota.get("read_error"):
+                raise QuotaReadError()
             if quota.get("subscription_only") is not True:
                 raise CodexLimitError("Subscription-only usage not verified", launched=False)
             blocked, reset = official_limit(quota)
