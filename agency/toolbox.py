@@ -38,7 +38,7 @@ def tool(name, description, args):
 
 
 class Toolbox:
-    def __init__(self, runtime, tree, guard, model, skills, public=False, topic=None):
+    def __init__(self, runtime, tree, guard, model, skills, public=False, topic=None, *, archive=None):
         self.runtime, self.tree, self.guard, self.model = runtime, tree, guard, model
         self.skills = skills
         self.fixed_query = None if public else topic
@@ -50,6 +50,12 @@ class Toolbox:
         self.pages, self.queries = {}, {}
         self.passages = {}
         self.search_count = 0
+        self.archive = archive
+        if archive:
+            for key, hits in archive.searches().items():
+                self.hits.update({row["url"]:row for row in hits})
+                self.queries[key] = json.dumps(hits[:16],ensure_ascii=False)
+            self.reader.hosts = frozenset(urlsplit(u).hostname for u in self.hits)
         self.specs = [
             tool("terminal","Run POSIX shell in persistent /work. Inspect or edit files, build and test. "
                  "No network. Use head, tail or sed for long output. Keep deliverables only.",{"command":TEXT}),
@@ -174,6 +180,9 @@ class Toolbox:
             key = " ".join(args["query"].lower().split())
             if key in self.queries:
                 return self.queries[key]
+            from .privacy import has_credentials
+            if has_credentials(args["query"]) or re.search(r"@|\b(?:\d[ -]?){12,}\b",args["query"]):
+                raise GuestError("Use a non-sensitive public query")
             if self.search_count >= 6:
                 raise GuestError("Search budget exhausted. Report shortfall")
             self.search_count += 1
@@ -184,6 +193,8 @@ class Toolbox:
             result = json.dumps(compact,ensure_ascii=False)
             if compact:
                 self.queries[key] = result
+                if self.archive:
+                    self.archive.remember(key,compact)
             return result
         if name == "find":
             async def find(url):
@@ -212,8 +223,13 @@ class Toolbox:
         if url not in self.hits:
             raise GuestError("Use a search result URL")
         if url not in self.pages:
-            _,digest,raw = await asyncio.to_thread(self.reader.fetch,url)
-            text = await asyncio.to_thread(extract,raw,blocks=True)
+            saved = self.archive.read(url) if self.archive else None
+            if not saved:
+                _,digest,raw = await asyncio.to_thread(self.reader.fetch,url)
+                self.guard()
+                saved = (await asyncio.to_thread(self.archive.save,url,raw) if self.archive else
+                         (await asyncio.to_thread(extract,raw,blocks=True),digest))
+            text,digest = saved
             while self.pages and sum(len(p[0]) for p in self.pages.values())+len(text)>12_000_000:
                 del self.pages[next(iter(self.pages))]
             self.pages[url] = text,digest
@@ -239,8 +255,11 @@ class Toolbox:
             key = re.sub(r"\W+","",name.casefold())
             if len(key)<5 or key in seen or not 16<=len(fact)<=600:
                 continue
-            if url in self.pages:
-                text,digest = self.pages[url]
+            page = self.pages.get(url)
+            if not page and getattr(self,"archive",None):
+                page = self.archive.read(url)
+            if page:
+                text,digest = page
                 quote = bound_quote(text,name,fact)
             else:
                 clips,digest = getattr(self,"passages",{}).get(url,([],None))

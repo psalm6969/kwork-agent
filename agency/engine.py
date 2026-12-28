@@ -524,7 +524,8 @@ class Agency:
              "economics": economics(self, p), "resources": resources(self), "executor": capabilities(self)}
             for key, (p, _, _) in details.items()
         ]
-        model, effort = route("analysis" if any(len(item["description"]) > 1700 for item in payload) else "simple")
+        from .codex import analysis_task
+        model, effort = route(analysis_task(payload))
         if self.stopped() or not self._available_jobs():
             raise asyncio.CancelledError
         started = asyncio.get_running_loop().time()

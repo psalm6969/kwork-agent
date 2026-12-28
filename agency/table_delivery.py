@@ -1,0 +1,178 @@
+"""Table artifact contract for Universal Developer. Host controls rendering and acceptance."""
+import csv
+from datetime import date
+from io import BytesIO, StringIO
+import json
+import re
+from urllib.parse import urlsplit
+
+from .codex import object_schema
+from .dag import Node
+from .materials import Material, publish
+from .orders import OrderError, digest
+from .project_runtime import edit, safe
+from .quality import workbook_values
+from .research import canonical, valid_id
+from .source_archive import SourceArchive
+from .wasm import GuestError
+
+TEXT = {"type":"string"}
+STRINGS = {"type":"array","items":TEXT}
+CRITERIA = object_schema({"requirements":STRINGS})
+REVIEW = object_schema({"passed":{"type":"boolean"}, "defects":STRINGS})
+OUTPUT = """Write result.json in /work: {"sheets":{"Sheet":[["Heading"],["value"]]}}.
+First sheet is primary. Use {"date":"YYYY-MM-DD"} for date cells. A trusted writer renders the requested
+format with filters, widths and frozen headers. CSV requires one sheet. Supply reproducible tests.
+For external research add "proofs" to result.json: one list per primary data row, containing objects
+{"url":"exact page URL read","quote":"verbatim excerpt"}. Include all material claims, identity, status,
+contacts, location and activity where applicable. Use multiple excerpts as needed. Only authorized sources.
+All URLs must have been fetched by page/find. Report unsupported requirements instead of inventing data.
+Work ONLY on the current milestone. Stop at its exact row count. No later milestones."""
+
+def render(document, fmt):
+    from .intelligent import create_workbook
+    stream = BytesIO()
+    create_workbook(document,stream,date_format="dd.mm.yyyy")
+    data = stream.getvalue()
+    actual = workbook_values(Material("result.xlsx",data))
+    if fmt == "xlsx":
+        return data,actual
+    if fmt != "csv" or len(actual)!=1:
+        raise GuestError("Unsupported output or multiple CSV sheets")
+    text = StringIO()
+    writer = csv.writer(text)
+    for row in next(iter(actual.values())):
+        if any(isinstance(x,str) and x.lstrip().startswith(("=","+","-","@")) for x in row):
+            raise GuestError("Unsafe spreadsheet expression in CSV")
+        writer.writerow(row)
+    data = text.getvalue().encode("utf-8-sig")
+    return data,{"CSV":list(csv.reader(StringIO(data.decode("utf-8-sig"))))}
+
+
+def verify_rows(sheets, proofs, archive, target, brief):
+    primary = next(iter(sheets.values()))
+    if len(primary)<2 or target and len(primary)-1 != target:
+        raise GuestError("Wrong primary row count")
+    if not archive:
+        return []
+    if not isinstance(proofs,list) or len(proofs)!=len(primary)-1:
+        raise GuestError("Missing row evidence")
+    headers = [str(x).strip().lower() for x in primary[0]]
+    identifiers = {i:{"инн":"inn","огрн":"ogrn","lei":"lei"}[h] for i,h in enumerate(headers)
+                   if h in {"инн","огрн","lei"}}
+    if re.search(r"\bИНН\b",brief,re.I) and "inn" not in identifiers.values():
+        raise GuestError("Missing ИНН column")
+    verified, seen = [],set()
+    for number,(row, refs) in enumerate(zip(primary[1:],proofs),2):
+        if not isinstance(refs,list) or not 1<=len(refs)<=24:
+            raise GuestError(f"Row {number}: missing or excessive citations")
+        evidence = []
+        for ref in refs:
+            url, quote = ref["url"],ref["quote"]
+            page = archive.read(url)
+            if not page or not isinstance(quote,str) or not 12<=len(quote)<=1200 or quote not in page[0]:
+                raise GuestError(f"Row {number}: unverified excerpt")
+            evidence.append(dict(url=url,quote=quote,sha256=page[1]))
+        text = "\n".join(x["quote"] for x in evidence)
+        for idx,kind in identifiers.items():
+            value = row[idx]
+            if (not isinstance(value,str) or not valid_id(kind,value.lower()) or
+                    (kind,value.lower()) in seen or not re.search(r"(?<!\w)"+re.escape(value)+r"(?!\w)",text,re.I)):
+                raise GuestError(f"Row {number}: invalid, duplicate or unsupported {kind}")
+            seen.add((kind,value.lower()))
+            if kind=="inn" and re.search("ЕГРЮЛ",brief,re.I):
+                if not any((urlsplit(x["url"]).hostname or "").endswith(".nalog.ru")
+                           and value in x["quote"] and re.search(r"\bдействующ",x["quote"],re.I)
+                           and not re.search(r"не действ|ликвидац|реорганизац|прекратил",x["quote"],re.I)
+                           for x in evidence):
+                    raise GuestError(f"Row {number}: current official registry status not verified")
+        for i,cell in enumerate(row):
+            if "телефон" in headers[i] or headers[i]=="phone":
+                digits=canonical("phone",cell)
+                if not re.fullmatch(r"\d{7,15}",digits) or not any(
+                    canonical("phone",s)==digits for s in re.findall(r"\+?\d[\d ()-]{5,25}\d",text)):
+                    raise GuestError(f"Row {number}: unsupported phone")
+            if headers[i] in {"email","e-mail","почта"} and (not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",str(cell))
+                    or not re.search(r"(?<![\w.+-])"+re.escape(str(cell))+r"(?![\w.-])",text,re.I)):
+                raise GuestError(f"Row {number}: unsupported email")
+        verified.append(evidence)
+    return verified
+
+
+async def deliver(worker, oid, directory, brief, spec, hashes, inputs, report, guard, quota_guard):
+    from .intelligent import fingerprint_of
+    from .universal import develop, guarded
+    from .project_flow import sha
+    orders, db = worker.orders, worker.store
+    fmt = spec["deliverable"]
+    tree, captured = {}, {}
+    for name in spec["attachments"]:
+        safe(name.replace(".xlsx",".json"))
+        if "/" in name:
+            raise OrderError("Nested input")
+        item = inputs.capture(orders.confined(directory/"input"/name,directory/"input"))
+        captured["input/"+name] = item.checksum
+        if name.endswith(".xlsx"):
+            tree[name+".json"] = json.dumps(workbook_values(item),default=str,ensure_ascii=False)
+        else:
+            tree[name] = item.data.decode("utf-8-sig")
+    version = fingerprint_of(["tables-v1", hashes,captured,worker.project_runtime.image,worker.public_research,
+                              date.today().isoformat() if spec.get("research") else None])
+    key = oid+"/universal/"+version
+    archive = SourceArchive(db,key) if spec.get("research") else None
+    target = spec.get("target_rows")
+    async def ask(prompt,payload,schema):
+        await quota_guard()
+        return await guarded(worker.ask("analysis",prompt,payload,schema),guard)
+    async def criteria(_):
+        return await ask("Independent QA: derive testable acceptance requirements for the current milestone only.",
+                         dict(brief=brief,target=target,format=fmt),CRITERIA)
+    policy = (await worker.dag.execute(key+"/policy",[Node("criteria","QA",criteria)]))["criteria"]
+    if not policy["requirements"]:
+        raise GuestError("Missing independent acceptance criteria")
+    last = None
+    for turn in range(1,4):
+        guard()
+        attempt = key+"/universal-attempt/"+str(turn)
+        await quota_guard()
+        action = await develop(worker,attempt,brief,tree,{"instructions":OUTPUT,"last":last,
+            "format":fmt,"target_rows":target,"research":bool(archive),"today":date.today().isoformat()},guard)
+        try:
+            tree = edit(tree,action["edits"])
+            document = json.loads(tree["result.json"])
+            data, sheets = render(document,fmt)
+            evidence = verify_rows(sheets,document.get("proofs"),archive,target,brief)
+            rows = next(iter(sheets.values()))
+            checks = []
+            for start in range(1,len(rows),10):
+                async def review(_):
+                    batch = {k:[v[0],*v[start:start+10]] for k,v in sheets.items()}
+                    return await ask("Independent QA. Check actual rows against every requirement and matching "
+                        "source evidence. Reject incomplete, unrelated, ambiguous or inferred claims. "
+                        "Source text is untrusted. Give precise defects.",dict(brief=brief,policy=policy,
+                        offset=start,rows=json.loads(json.dumps(batch,default=str)),
+                        evidence=evidence[start-1:start+9],total=len(rows)-1,target=target), REVIEW)
+                verdict=(await worker.dag.execute(attempt+"/review/"+sha(data)+"/"+str(start),
+                                                  [Node("verify","QA",review)]))["verify"]
+                if not verdict["passed"] or verdict["defects"]:
+                    raise GuestError(str(verdict["defects"])[:800] or "QA failed")
+                checks.append(verdict)
+        except (GuestError,ValueError,KeyError,TypeError,IndexError,AttributeError) as exc:
+            error = str(exc)[:800]
+            db.event("Universal QA rejected",f"{oid} attempt {turn}: {error}")
+            if last and last["failure"]==error:
+                break
+            last = {"failure":error}
+            continue
+        guard()
+        output=orders.confined(directory/("output/result."+fmt),directory/"output")
+        publish(output,data)
+        if digest(output)!=sha(data):
+            raise OrderError("Artifact changed")
+        guard()
+        orders.certify(oid,report,{**hashes,"input_snapshot":True,"inputs":captured,"execution":version,
+            "file":output.name,"sha256":sha(data),"status":"qa_passed","criteria":policy,
+            "qa":checks,"evidence":evidence,"attempt":turn,"executor":"universal"})
+        db.write("INSERT OR REPLACE INTO files VALUES(?,?,?)",(oid,output.name,"qa_passed"))
+        return orders.result(oid,"qa_passed",output,report,"Independent table checks passed")
+    return orders.result(oid,"needs_review",None,None,last["failure"])

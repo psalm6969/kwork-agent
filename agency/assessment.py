@@ -14,13 +14,19 @@ def capabilities(agency):
     guest = getattr(agency, "market_guest", None) or getattr(specialist, "guest", None)
     from .wasm import PythonGuest, RELEASE, MAX_INPUT, MAX_OUTPUT
     wasi = isinstance(guest, PythonGuest)
+    universal = (getattr(specialist,"universal",False) and agency.store.simulation
+                 and getattr(agency,"container_ready",False))
     return {
-        "Universal Developer": ("Симуляция: локальный CLI Python/Node, stdin/stdout, проверяемые примеры и пересчёт в Docker."
-                                if getattr(specialist,"universal",False) and getattr(agency,"container_ready",False)
+        "Universal Developer": ("Sandbox: CLI, Web, табличные артефакты CSV и XLSX, независимая проверка в изоляции."
+                                if universal
                                 else "Недоступен. Не обещать автономный поиск или произвольный стек."),
         "подтверждено": ["CSV, JSON, проверка таблиц Excel средствами Python",
                          "многофайловые Python-проекты, тесты и правки в изоляции"],
-        "поиск": "HTTPS по разрешённому каталогу, таблицы и JSON-LD" if getattr(agency,"research_seeds",()) else "Поиск юрлиц по GLEIF (LEI). Не подтверждает ИНН, услуги и данные ЕГРЮЛ.",
+        "поиск": ("Web Search и контролируемый HTTPS для публичных источников. Доступность сайтов, "
+                  "подтверждение ЕГРЮЛ и достижимость объёма требуют проверки."
+                  if universal and specialist.public_research else
+                  "HTTPS по разрешённому каталогу, таблицы и JSON-LD" if getattr(agency,"research_seeds",()) else
+                  "Поиск юрлиц по GLEIF (LEI). Не подтверждает ИНН, услуги и данные ЕГРЮЛ."),
         "технический маршрут": "ZIP до 80 текстовых файлов, 120000 байт, Python CLI с JSON-ответом. "
                                "Только локальные проверки. Не обещать Node-проекты, сеть или установку пакетов.",
         "WASI": {"активен": wasi, "Python": RELEASE, "вход/выход байт": [MAX_INPUT, MAX_OUTPUT],
@@ -77,6 +83,24 @@ def universal_cli(agency,text):
 
 
 def execution_spec(agency, brief, names):
+    worker = agency.intelligent
+    if getattr(worker,"universal",False):
+        if not (agency.store.simulation and agency.container_ready and agency.store.settings()["mode"]=="sandbox"):
+            return None
+        if not WEB.search(brief) and not universal_cli(agency,brief) and not unsupported_stack(brief):
+            formats = re.findall(r"\b(?:xlsx|excel|csv)\b",brief,re.I)
+            if formats and all(n.lower().endswith((".xlsx",".csv",".json",".txt",".tsv")) for n in names):
+                return dict(runtime="universal",kind="technical_project",attachments=names,
+                            deliverable="csv" if formats[-1].lower()=="csv" else "xlsx",
+                            research=bool(not names or REGISTER.search(brief)))
+        project = legacy_spec(agency,brief,names)
+        if project and project["kind"]=="technical_project":
+            return dict(project,runtime="universal")
+        return None
+    return legacy_spec(agency,brief,names)
+
+
+def legacy_spec(agency, brief, names):
     from .intelligent import MARK
     from .kwork_exchange import allowed_file
     if universal_cli(agency,brief):

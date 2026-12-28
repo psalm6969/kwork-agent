@@ -142,6 +142,7 @@ class Session:
             run = journal.codex_context(name, effort, prompt, schema)
             update = lambda **kw: journal.codex_update(run, **kw)
             self.usage, self.output = {}, ""
+            previous_calls = self.tools.calls if self.tools else 0
             state = "interrupted"
             try:
                 update(pid=self.proc.pid, started_at=utc_stamp(), thread_id=self.thread, state="running")
@@ -163,6 +164,6 @@ class Session:
             finally:
                 update(ended_at=utc_stamp(), state=state, usage=json.dumps({
                     **self.usage, **self.audit, "turn_id":self.turn, "routing":self.reason,
-                    "tool_calls":self.tools.calls if self.tools else 0}))
+                    "tool_calls":self.tools.calls-previous_calls if self.tools else 0}))
                 if state == "done":
                     self.turn = None

@@ -82,6 +82,35 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
         if (not db.simulation or type(runtime) is not ContainerProject or not runtime.wsl
                 or runtime.image != IMAGE or not isinstance(worker.model, Codex)):
             raise OrderError("Universal trials require isolated Docker and simulation")
+    stop = db.path.parent / "stop.flag"
+
+    def guard():
+        settings = db.settings()
+        if (stop.exists() or settings["halted"] or settings["paused"] or overdue(spec)
+                or (not db.simulation and settings["mode"] != worker.allowed_mode)):
+            raise OrderError("Project paused or expired")
+        inputs.verify(compare_original_bytes=True)
+
+    async def quota_guard():
+        guard()
+        if worker.model is None:
+            raise OrderError("Model disabled in offline replay")
+        if isinstance(worker.model, Codex):
+            from .codex import official_limit
+            if getattr(worker.model.journal, "store", None) is not db:
+                raise OrderError("Project requires an isolated run journal")
+            quota = await worker.model.quota()
+            blocked, reset = official_limit(quota)
+            if (blocked or not quota.get("quota") or quota.get("limit_reached") is not False
+                    or db.settings()["ai_paused_until"] > now()):
+                raise CodexLimitError("Квота подписки недоступна", retry_at=reset, launched=False)
+        guard()
+
+    if universal and spec.get("deliverable"):
+        from .table_delivery import deliver
+        guard()
+        return await deliver(worker,oid,directory,brief,spec,hashes,inputs,report,guard,quota_guard)
+
     if web:
         from .project_container import ContainerProject, IMAGE
         if type(runtime) is not ContainerProject or runtime.image != IMAGE or not runtime.wsl or checks:
@@ -120,34 +149,10 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
     version = fingerprint_of(["project-v1", hashes, captured if web or universal else archive.checksum, runtime.tools, instruction])
     if universal:
         version = fingerprint_of(["universal-v3", version, worker.public_topics.get(oid),worker.public_research])
-    stop = db.path.parent / "stop.flag"
-
-    def guard():
-        settings = db.settings()
-        if (stop.exists() or settings["halted"] or settings["paused"] or overdue(spec)
-                or (not db.simulation and settings["mode"] != worker.allowed_mode)):
-            raise OrderError("Project paused or expired")
-        inputs.verify(compare_original_bytes=True)
-
     async def plan(_):
         guard()
         return {"brief": brief, "paths": sorted(tree), "tools": runtime.tools,
                 "steps": ["Inspect source", "Implement changes", "Run tests", "Independent black-box QA"]}
-
-    async def quota_guard():
-        guard()
-        if worker.model is None:
-            raise OrderError("Model disabled in offline replay")
-        if isinstance(worker.model, Codex):
-            from .codex import official_limit
-            if getattr(worker.model.journal, "store", None) is not db:
-                raise OrderError("Project requires an isolated run journal")
-            quota = await worker.model.quota()
-            blocked, reset = official_limit(quota)
-            if (blocked or not quota.get("quota") or quota.get("limit_reached") is not False
-                    or db.settings()["ai_paused_until"] > now()):
-                raise CodexLimitError("Квота подписки недоступна", retry_at=reset, launched=False)
-        guard()
 
     async def acceptance(_):
         await quota_guard()

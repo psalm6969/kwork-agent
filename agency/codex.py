@@ -71,10 +71,20 @@ def route(task):
     return {
         "simple": ("gpt-6-luna", "low"),
         "discovery": ("gpt-6-luna", "low"),
+        "research": ("gpt-6-luna", "medium"),
         "analysis": ("gpt-6.2-sol", "low"),
         "execution": ("gpt-6.2-sol", "medium"),
         "complex": ("gpt-6.2-sol", "high"),
     }[task]
+
+
+def analysis_task(cards):
+    for card in cards:
+        economics = card.get("economics") or {}
+        if (economics.get("risks") or economics.get("days") is None and card.get("maximum_budget")
+                or len(cards)>1 and len(card.get("description",""))>1700):
+            return "analysis"
+    return "simple"
 
 
 def object_schema(properties):
@@ -420,7 +430,8 @@ class Codex:
             else:
                 trace = None
             token = _TRACE.set(trace)
-            audit = dict(requested_model=model,requested_effort=effort,actual_model=None,actual_effort=None)
+            audit = dict(requested_model=model,requested_effort=effort,actual_model=None,actual_effort=None,
+                         routing=task)
             route_token = _ROUTE.set(audit)
             try:
                 self.guard()
@@ -483,7 +494,7 @@ class Codex:
         from .portfolio_catalog import relevant
         from .privacy import model_context
 
-        task = "analysis" if any(len(item["description"]) > 1700 for item in projects) else "simple"
+        task = analysis_task(projects)
         cards = [{**item, "verified_demos": relevant(item["title"] + " " + item["description"])} for item in projects]
         from .assessment import GUIDANCE
         prompt = self.analysis_rules() + GUIDANCE + "\nДанные проектов JSON:\n" + model_context(cards)
@@ -513,7 +524,7 @@ class Codex:
     def analysis_version(self):
         import hashlib
         from .assessment import GUIDANCE
-        return hashlib.sha256((self.legacy_analysis_version() + GUIDANCE +
+        return hashlib.sha256(("risk-v2" + self.legacy_analysis_version() + GUIDANCE +
                                json.dumps(BID_SCHEMA, sort_keys=True)).encode()).hexdigest()
 
     def legacy_analysis_version(self):

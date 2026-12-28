@@ -2,7 +2,7 @@
 import re
 from urllib.parse import urlsplit
 
-from .codex import CodexError, object_schema
+from .codex import CodexError, object_schema, route
 from .privacy import has_credentials
 from .research import PublicResearch, ResearchError
 
@@ -142,7 +142,7 @@ async def research(box, topic, count, *, previous=()):
     if len(rows) >= count:
         return dict(rows=list(rows.values())[:count],missing=0)
     async with box:
-        agent = Session(box.model,("gpt-6-luna","low"),box.guard,"Public evidence")
+        agent = Session(box.model,route("research"),box.guard,"Evidence selection across sources")
         agent.tools = box
         async with agent.open():
             for attempt in range(2):

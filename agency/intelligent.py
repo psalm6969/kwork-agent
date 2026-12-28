@@ -50,7 +50,7 @@ def fingerprint_of(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
-def create_workbook(result, path):
+def create_workbook(result, path, *, date_format="yyyy-mm-dd"):
     sheets = result.get("sheets")
     if not isinstance(sheets, dict) or not 1 <= len(sheets) <= 8:
         raise GuestError("Нужен объект sheets с 1–8 листами")
@@ -89,11 +89,12 @@ def create_workbook(result, path):
                     if isinstance(value, str):
                         sheet.cell(number, index).data_type = "s"
                     elif isinstance(value,date):
-                        sheet.cell(number,index).number_format = "yyyy-mm-dd"
+                        sheet.cell(number,index).number_format = date_format
             sheet.auto_filter.ref = sheet.dimensions
             for index,cell in enumerate(sheet[1],1):
                 cell.font = Font(bold=True)
-                sheet.column_dimensions[get_column_letter(index)].width = min(52,max(14,len(str(cell.value))+4))
+                width = max((len(str(row[index-1])) for row in rows if len(row)>=index),default=0)
+                sheet.column_dimensions[get_column_letter(index)].width = min(60,max(14,width+4))
         workbook.save(path)
     finally:
         workbook.close()
@@ -231,6 +232,10 @@ class IntelligentOrders:
             brief, spec, request_hashes = read_brief_snapshot(inputs.capture(brief_path), inputs.capture(spec_path))
             if overdue(spec):
                 return self.orders.result(order_id, "expired", None, None, "Срок заказа истёк")
+            if self.universal and spec.get("kind") != "technical_project":
+                raise OrderError("Universal contract required. Legacy fallback disabled")
+            if spec.get("runtime") == "universal" and not self.universal:
+                raise OrderError("Resume with Universal Developer")
             if spec.get("kind") == "technical_project":
                 from .project_flow import run_project
                 return await run_project(self, order_id, directory, brief, spec, request_hashes, inputs, report)

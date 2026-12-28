@@ -119,8 +119,12 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                "Final checks run in fresh containers without installed dependencies.",
                "files":public_tree(tree),
                "feedback":feedback,"public_search":public,"suggested_topic":public_topic}
+    archive = None
+    if public or public_topic:
+        from .source_archive import SourceArchive
+        archive = SourceArchive(worker.store,key.split("/universal-attempt/")[0])
     def tools(base):
-        return Toolbox(runtime,base,guard,model,SKILLS,public,public_topic)
+        return Toolbox(runtime,base,guard,model,SKILLS,public,public_topic,archive=archive)
     async def open_session(scope,pair,reason,box):
         session = Session(model,pair,guard,reason)
         session.tools = box

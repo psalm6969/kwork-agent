@@ -532,7 +532,7 @@ class QuotaPressure:
 
 
 class SandboxRun:
-    def __init__(self, root, case, *, ai=False, model=None, guest=None, use_full_quota=False, _shared=None):
+    def __init__(self, root, case, *, ai=False, model=None, guest=None, use_full_quota=False, _shared=None, universal=False):
         self.root, self.case = Path(root).resolve(), case
         self.store = _shared or Store(self.root / "sandbox.sqlite3", simulation=True)
         self.market = SandboxMarketplace(self.store, case, self.root)
@@ -557,7 +557,7 @@ class SandboxRun:
             from .project_container import ContainerProject
             from .wasm import PythonGuest
             technical = case.kind == "technical_project"
-            self.market.runtime = ContainerProject(IMAGE, wsl=True) if technical else None
+            self.market.runtime = ContainerProject(IMAGE, wsl=True) if technical or universal else None
             provider = model or Codex(ROOT / "skills", timeout=240, slot_dir=CODEX_SLOTS)
             checks = {}
             if technical and not self.market.public:
@@ -565,7 +565,8 @@ class SandboxRun:
                 checks = {revision_id(case.id,r):list(vectors(case.id,r)) for r in (1,2)}
             specialist = IntelligentOrders(self.orders, provider, None, self.root / "tool-library",
                 guest=guest or (None if technical else PythonGuest(fuel=120_000_000_000)),
-                project_runtime=self.market.runtime, project_checks=checks)
+                project_runtime=self.market.runtime, project_checks=checks,
+                universal=universal, public_research=universal and self.market.public)
         elif case.id in TRIALS:
             from .intelligent import IntelligentOrders
             from .sandbox_verification import verify
@@ -582,7 +583,7 @@ class SandboxRun:
             self.store.recover()
 
     @classmethod
-    def marketplace(cls, root, keys=None, *, model=None, guest=None, public_dir=None, buyer_review=None):
+    def marketplace(cls, root, keys=None, *, model=None, guest=None, public_dir=None, buyer_review=None, universal=False):
         """One wallet, store, worker budget and lease. Each buyer owns its dialogue and revisions."""
         from .project_container import image_ready
         catalogue, topics, batch_hash = public_batch(public_dir) if public_dir else (OFFERS, [], None)
@@ -592,6 +593,10 @@ class SandboxRun:
         store.write("CREATE TABLE IF NOT EXISTS sandbox_batch(id INTEGER PRIMARY KEY CHECK(id=1), cases TEXT NOT NULL)")
         batch = store.query("SELECT cases FROM sandbox_batch")
         saved = json.loads(batch[0]["cases"]) if batch else []
+        if universal and not public_dir:
+            raise ValueError("Universal marketplace requires cleared public materials")
+        if batch and universal != bool(store.query("SELECT 1 FROM events WHERE label='universal_market'")):
+            raise ValueError("Cannot change executor during a trial")
         keys = list(keys if keys is not None else saved or catalogue)
         if not keys or len(set(keys)) != len(keys) or not set(keys) <= catalogue.keys() or (batch and keys != saved):
             raise ValueError("Состав покупателей должен совпадать с сохранённым запуском")
@@ -605,13 +610,15 @@ class SandboxRun:
         if not batch:
             with store.connection(immediate=True) as db:
                 db.execute("INSERT INTO sandbox_batch VALUES(1,?)", (json.dumps(keys),))
+                if universal:
+                    db.execute("INSERT INTO events(label,info,created_at) VALUES('universal_market','app-server',?)",(now(),))
                 if public_dir:
                     db.execute("INSERT INTO events(label,info,created_at) VALUES('public_batch',?,?)", (batch_hash, now()))
                     db.execute("UPDATE settings SET value=? WHERE key='scout_topics'", (json.dumps(topics),))
         store.recover()
         runs = {}
         for key in keys:
-            run = cls(root, catalogue[key], ai=True, model=model, guest=guest, _shared=store)
+            run = cls(root, catalogue[key], ai=True, model=model, guest=guest, _shared=store, universal=universal)
             run.market.buyer_review = buyer_review
             model = run.agency.codex
             guest = run.agency.intelligent.guest or guest
@@ -711,7 +718,7 @@ class SandboxRun:
             delay = (datetime.fromisoformat(cfg["ai_paused_until"]) - datetime.now(timezone.utc)).total_seconds()
             await asyncio.sleep(min(5, max(0.001, delay)))
 
-    async def run_market(self, *, steps=60, on_progress=None, wait_quota=True):
+    async def run_market(self, *, steps=60, on_progress=None, wait_quota=True, pilot_only=False):
         db, agency = self.store, self.agency
         def states():
             return {r["case_id"]: r["stage"] for r in db.query("SELECT case_id,stage FROM sandbox_session")}
@@ -723,6 +730,8 @@ class SandboxRun:
         waiting = False
         while steps > 0:
             before = states()
+            if pilot_only and any(run.public_event("submitted-0") for run in self.buyers.values()):
+                break
             if all(v in TERMINAL for v in before.values()):
                 break
             if blocked():
@@ -1050,7 +1059,7 @@ class SandboxRun:
                     due=datetime.fromisoformat(terms["deadline"])
                 extra+=f"\nПисьменно согласованное изменение v{version} (приоритет над прежними условиями): "+change["body"]
         spec["deadline"]=due.isoformat()
-        if target and spec.get("source_batch"):
+        if target and (spec.get("source_batch") or spec.get("runtime")=="universal"):
             spec["target_rows"]=target
             extra+=f"\nСогласованный объём этого этапа: {target} строк данных."
         return extra
@@ -1096,7 +1105,7 @@ class SandboxRun:
                         scope+="\nИсправьте предыдущую версию с учётом согласованных правок. Не теряйте исходные требования."
                     else:
                         scope += "\nПилот согласован. Завершить исходное ТЗ полностью. Пилот: "+self.case.pilot
-                    if spec.get("web") or spec.get("kind")=="intelligent":
+                    if spec.get("web") or spec.get("kind")=="intelligent" or spec.get("deliverable"):
                         prior = self.store.query("SELECT name,digest FROM sandbox_deliveries WHERE case_id=? AND revision=?",(key,revision-1))[0]
                         passed_name = "approved"+Path(prior["name"]).suffix
                         if passed_name.casefold() in {n.casefold() for n in self.case.attachments}:
@@ -1404,6 +1413,10 @@ def cli():
     batch.add_argument("--id", required=True)
     batch.add_argument("--steps", type=int, default=60)
     batch.add_argument("--buyer-review",action="store_true",help="Ожидать независимые квитанции в buyer/")
+    batch.add_argument("--universal",action="store_true",help="Изолированный Universal Developer с публичными материалами")
+    batch.add_argument("--catalogue", type=str, help="Имя публичного каталога в work/")
+    batch.add_argument("--only", nargs="+", help="Ограничить выдачу Sandbox выбранными ID")
+    batch.add_argument("--pilot-only",action="store_true")
     batch.add_argument("--public", action="store_true", help="Публичные объявления work/<id>/public.json до согласования")
     trial = sub.add_parser("trial", help="Запустить или продолжить незнакомый заказ в Sandbox")
     trial.add_argument("case", choices=TRIALS)
@@ -1470,9 +1483,16 @@ def cli():
         if args.command == "marketplace":
             if args.buyer_review and not args.public:
                 parser.error("--buyer-review требует --public")
-            run = SandboxRun.marketplace(root, public_dir=ROOT / "work" / name if args.public else None,
+            catalogue = args.catalogue or name
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", catalogue):
+                parser.error("Invalid public catalogue")
+            run = SandboxRun.marketplace(root, keys=args.only, universal=args.universal,
+                                         public_dir=ROOT / "work" / catalogue if args.public else None,
                                          buyer_review=buyer_review(root) if args.buyer_review else None)
-            print(json.dumps(asyncio.run(run.run_market(steps=args.steps)), ensure_ascii=False))
+            if args.pilot_only and (not args.buyer_review or len(run.buyers)!=1 or not run.case.pilot):
+                parser.error("Expected a single pilot with independent review")
+            print(json.dumps(asyncio.run(run.run_market(steps=args.steps,pilot_only=args.pilot_only,
+                                                       wait_quota=not args.pilot_only)), ensure_ascii=False))
             return
         case = {**BY_ID, **TRIALS}[args.case]
         sandbox = SandboxRun(root, case, ai=True if case.id in TRIALS else args.ai,
