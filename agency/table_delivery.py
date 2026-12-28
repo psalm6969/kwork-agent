@@ -26,7 +26,9 @@ format with filters, widths and frozen headers. CSV requires one sheet. Supply r
 For external research add "proofs" to result.json: one list per primary data row, containing objects
 {"url":"exact page URL read","quote":"verbatim excerpt"}. Include all material claims, identity, status,
 contacts, location and activity where applicable. Use multiple excerpts as needed. Only authorized sources.
-All URLs must have been fetched by page/find. Report unsupported requirements instead of inventing data.
+Use page to read archived browser documents, including public PDFs. Never treat a search result as proof.
+After each confirmed record save the current valid result.json in /work via terminal, including evidence.
+Report unsupported requirements instead of inventing data.
 Work ONLY on the current milestone. Stop at its exact row count. No later milestones."""
 
 def render(document, fmt):

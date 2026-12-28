@@ -209,6 +209,16 @@ class PublicResearch:
     def _request(self, url):
         parsed = self._validate(url)
         host = parsed.hostname
+        self.pace(host)
+        if os.name == "nt":
+            from .yandex_transport import ZONES, read
+            if host.endswith(ZONES):
+                limit = MAX_PAGE if parsed.path=="/robots.txt" else min(8<<20,getattr(self,"page_budget",MAX_PAGE))
+                return read(url,self._address(host),limit)
+            return self._external(url)
+        return self._download(parsed)
+
+    def pace(self, host):
         if getattr(self,"stopped",lambda:False)():
             raise ResearchError("Research paused")
         rules = self.robots.get(host)
@@ -224,13 +234,6 @@ class PublicResearch:
         if getattr(self,"stopped",lambda:False)():
             raise ResearchError("Research paused")
         self.http_attempts += 1
-        if os.name == "nt":
-            from .yandex_transport import ZONES, read
-            if host.endswith(ZONES):
-                limit = MAX_PAGE if parsed.path=="/robots.txt" else min(8<<20,getattr(self,"page_budget",MAX_PAGE))
-                return read(url,self._address(host),limit)
-            return self._external(url)
-        return self._download(parsed)
 
     def _external(self, url):
         folder = Path(__file__).resolve().parents[1] / "work" / "research-fetcher"
@@ -285,7 +288,7 @@ class PublicResearch:
         except (OSError, http.client.HTTPException) as exc:
             raise ResearchError(f"Источник недоступен ({type(exc).__name__})") from None
 
-    def fetch(self, url):
+    def check(self, url):
         parsed = self._validate(url)
         host = parsed.hostname
         if host not in self.robots:
@@ -297,6 +300,10 @@ class PublicResearch:
             self.robots[host] = rules
         if not self.robots[host].can_fetch(USER_AGENT, url):
             raise ResearchError("Путь закрыт правилами robots.txt")
+        return parsed
+
+    def fetch(self, url):
+        host = self.check(url).hostname
         status, content_type, body = self._request(url)
         mime = "json" if host=="api.gleif.org" else "html"
         if status!=200 or mime not in content_type.lower():

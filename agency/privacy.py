@@ -132,7 +132,11 @@ def mask(text):
 
 
 def has_credentials(text):
-    return _mask(text, 0, contacts=False) != text
+    return mask_for_project(text) != text
+
+
+def mask_for_project(text):
+    return _mask(text, 0, contacts=False)
 
 
 class _Excerpt(str):

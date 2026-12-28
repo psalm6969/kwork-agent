@@ -82,11 +82,10 @@ class Toolbox:
                          {"queries":{"type":"array","items":TEXT,"minItems":1,"maxItems":8}}),
                     tool("recall","List up to 12 cached public URLs matching a term in the URL or search query. "
                          "Empty term lists recent sources. Use built-in Web Search for new queries.",{"term":TEXT}),
-                    tool("browser","Inspect public HTML in an isolated browser. open: HTTPS URL, dom: CSS selector "
-                         "or body, click: selector for a link or summary, screenshot: empty string. "
-                         "search: public text for a single same-origin GET search field. "
-                         "Only validated documents, no scripts, submissions or external assets. "
-                         "Use page to prove claims.",{"action":TEXT,"target":TEXT})]
+                    tool("browser","Read public pages with JS. open: HTTPS URL. dom, click, wait, fill, select: CSS selector. "
+                         "Use value for fill (public search text) or select (option label), otherwise empty. "
+                         "screenshot: empty target. Only approved public queries, no logins or writes. "
+                         "Use page with an archived document URL to verify evidence.",{"action":TEXT,"target":TEXT,"value":TEXT})]
             elif topic:
                 self.specs.append(tool("search","Search only the cleared suggested_topic.",{"query":TEXT}))
 
@@ -240,7 +239,7 @@ class Toolbox:
             from .research_browser import Browser
             if not self.browser:
                 self.browser = Browser(self)
-            return await self.browser.inspect(args["action"],args["target"])
+            return await self.browser.inspect(args["action"],args["target"],args.get("value",""))
         if name == "search":
             queries = args["queries"] if self.public else [args["query"]]
             if not isinstance(queries,list) or not 1<=len(queries)<=8 or any(

@@ -3,6 +3,7 @@ import ast
 import base64
 from dataclasses import dataclass
 from io import BytesIO
+from hashlib import sha256
 import json
 from pathlib import Path
 import re
@@ -10,7 +11,7 @@ import tempfile
 import zlib
 from zipfile import ZipFile, ZipInfo, BadZipFile, ZIP_STORED, ZIP_DEFLATED
 
-from .privacy import _secret_key, has_credentials, mask
+from .privacy import _secret_key, has_credentials, mask_for_project
 from .wasm import Buffer, GuestError, PythonGuest
 
 
@@ -77,13 +78,22 @@ def source_text(name, text):
             return re.sub(r"\{(?=\s*[a-zA-Z][\w-]*\s*:)", "{/**/", css)
         scan = declarations(text) if name.endswith(".css") else re.sub(
             r"(?is)<style\b[^>]*>.*?</style\s*>", lambda m: declarations(m[0]), text)
-        if not has_credentials(scan):
-            return text
-        raise GuestError("Project requires private review")
-    if not has_credentials(text):
+        text_to_check = scan
+    else:
+        text_to_check = text
+    checked = mask_for_project(text_to_check)
+    if checked == text_to_check:
         return text
-    error = GuestError("Project requires private review")
-    if not name.endswith(".py") or mask(text) != "[исключено: incomplete structured data]":
+    rule = "credential_or_sensitive_key"
+    if checked == "[исключено: incomplete structured data]":
+        rule = "incomplete_structured_data"
+    elif checked == "[исключено: duplicate JSON keys]":
+        rule = "duplicate_json_keys"
+    elif checked == "[исключено: unstructured key/value pair]":
+        rule = "unstructured_pair"
+    label = name if re.fullmatch(r"(?:result|main|data|records|proofs|report|index|output|script)\.(?:json|py|csv|html|js|txt|md)",name) else sha256(name.encode()).hexdigest()[:16]
+    error = GuestError(f"Project requires private review: file={label} rule={rule}")
+    if not name.endswith(".py") or rule != "incomplete_structured_data":
         raise error
     try:
         before = ast.parse(text)

@@ -2,6 +2,8 @@
 from datetime import date
 from hashlib import sha256
 import json
+import subprocess
+import sys
 from .research import ResearchError
 from .discovery import extract
 
@@ -77,4 +79,35 @@ class SourceArchive:
     def read(self, url):
         if snapshot := self.body(url):
             raw, digest = snapshot
+            if raw.startswith(b"%PDF-"):
+                return pdf_text(raw), digest
             return extract(raw,blocks=True),digest
+
+
+def pdf_text(raw):
+    # Parse document bytes in a short-lived process. No host paths or credentials are passed.
+    if not raw.startswith(b"%PDF-") or len(raw)>8<<20:
+        raise ResearchError("Invalid public PDF")
+    script = """
+import io, sys
+from pypdf import PdfReader
+reader = PdfReader(io.BytesIO(sys.stdin.buffer.read()))
+if reader.is_encrypted or len(reader.pages)>100:
+    raise ValueError()
+parts, size = [], 0
+for page in reader.pages:
+    text = " ".join(page.extract_text().split())
+    size += len(text)
+    if size > 1_000_000:
+        raise ValueError()
+    parts.append(text)
+sys.stdout.buffer.write("\\n".join(parts).encode())
+"""
+    try:
+        result = subprocess.run([sys.executable,"-I","-B","-c",script],input=raw,stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL,timeout=15,check=True)
+    except (OSError,subprocess.SubprocessError):
+        raise ResearchError("Public PDF cannot be parsed safely") from None
+    if not result.stdout.strip():
+        raise ResearchError("No readable PDF text")
+    return result.stdout.decode()

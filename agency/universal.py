@@ -194,6 +194,15 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                     first_turn = step==0 or not getattr(session,"has_work_context",False)
                     if public and first_turn and box.queries:
                         recovered["saved_pages"] = sorted(box.archive.saved_urls())[:32]
+                        if step == 0 and label == "lead":
+                            prior = worker.store.query("""SELECT c.result FROM codex_runs c
+                                JOIN dag_runs d ON d.id=c.task_run WHERE d.workflow LIKE ?
+                                AND d.state='failed' AND c.state='done' AND c.result IS NOT NULL
+                                ORDER BY c.rowid DESC LIMIT 1""",(root+"/native/lead/%",))
+                            if prior:
+                                previous = json.loads(prior[0]["result"])
+                                recovered["previous_research"] = {k:previous[k][:1300] for k in ("summary","limitations")
+                                                                   if isinstance(previous.get(k),str)}
                         recovered["saved_searches"] = [
                             {"query":query,"urls":[hit["url"] for hit in json.loads(value)[:5]]}
                             for query,value in [(k,v) for k,v in box.queries.items()
@@ -210,6 +219,7 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                         "The terminal is persistent. Only change assigned paths as a worker. "
                         "Use preview to inspect rendered web work and correct defects. "
                         "For public research choose native Web Search, browser, page or find. Check exact quotes with page. "
+                        "Use the interactive browser for dynamic public pages; wait for results, then read archived documents with page. "
                         "Use recall and alternative sources when needed. If native search is absent, use search with a batch of queries. "
                         "Return finish=true and reproducible offline tests (argv and stdin) when ready."}, ACTION),guard)
                     session.has_work_context = True
