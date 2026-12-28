@@ -192,13 +192,16 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                     session = await session_factory()
                     recovered = {}
                     first_turn = step==0 or not getattr(session,"has_work_context",False)
-                    if public and first_turn and box.queries:
+                    if public and first_turn and archive:
                         recovered["saved_pages"] = sorted(box.archive.saved_urls())[:32]
+                        if "result.json" in box.tree:
+                            recovered["checkpoint"] = "Inspect and continue the saved result.json. Recheck evidence before counting rows."
                         if step == 0 and label == "lead":
                             prior = worker.store.query("""SELECT c.result FROM codex_runs c
-                                JOIN dag_runs d ON d.id=c.task_run WHERE d.workflow LIKE ?
+                                JOIN dag_runs d ON d.id=c.task_run WHERE instr(d.workflow,?)=1
+                                AND instr(d.workflow,'/native/lead/')>0
                                 AND d.state='failed' AND c.state='done' AND c.result IS NOT NULL
-                                ORDER BY c.rowid DESC LIMIT 1""",(root+"/native/lead/%",))
+                                ORDER BY c.rowid DESC LIMIT 1""",(key+"/universal-v2/",))
                             if prior:
                                 previous = json.loads(prior[0]["result"])
                                 recovered["previous_research"] = {k:previous[k][:1300] for k in ("summary","limitations")

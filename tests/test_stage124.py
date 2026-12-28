@@ -61,3 +61,25 @@ def test_checkpoint_and_pdf_integrity(tmp_path):
     with pytest.raises(ResearchError):
         archive.save("https://example.org/empty.pdf",file.getvalue())
     assert archive.body("https://example.org/empty.pdf")[1]==sha256(file.getvalue()).hexdigest()
+
+
+def test_registry_status_must_be_explicit_and_consistent(tmp_path):
+    from agency.table_delivery import verify_rows
+    archive = SourceArchive(Store(tmp_path/"qa.db",simulation=True),"trial")
+    inn = "7707083893"
+    sheets = {"List":[["ИНН"],[inn]]}
+    for i, (status, extra, accepted) in enumerate([
+        ("Статус организации: действующая","",True),
+        ("Действующий устав","",False),
+        ("Статус: действующее","\nПрекращение деятельности",False),
+        ("Сведения о регистрации","",False),
+    ]):
+        url = f"https://example.nalog.ru/{i}"
+        quote = f"ИНН {inn} {status}"
+        archive.save(url,(quote+extra).encode())
+        args = (sheets,[[dict(url=url,quote=quote)]],archive,1,"ЕГРЮЛ")
+        if accepted:
+            assert verify_rows(*args)
+        else:
+            with pytest.raises(GuestError, match="registry status"):
+                verify_rows(*args)

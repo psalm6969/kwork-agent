@@ -56,8 +56,10 @@ class Browser:
         self.documents = []
         self.count = self.size = 0
         self.network_error = None
+        self.closing = False
 
     async def close(self):
+        self.closing = True
         try:
             if self.browser:
                 await self.browser.close()
@@ -75,6 +77,7 @@ class Browser:
         reader.hosts |= {host}
         await asyncio.to_thread(reader.check,url)
         await self.close()
+        self.closing = False
         self.host, self.url = host, url
         self.filled = self.pending = self.blocked = None
         self.network_error = self.denied = None
@@ -113,6 +116,13 @@ class Browser:
             await route.continue_()
 
     async def intercept(self, event):
+        try:
+            await self.handle_request(event)
+        except Error:
+            if not self.closing:
+                self.blocked = "Browser interception failed"
+
+    async def handle_request(self, event):
         if "responseStatusCode" in event or "responseErrorReason" in event:
             return await self.response(event)
         req = event["request"]
@@ -141,6 +151,8 @@ class Browser:
             self.count += 1
             await asyncio.to_thread(self.box.reader.pace,self.host)
             self.box.guard()
+            if self.closing:
+                return
         except (ResearchError,Error,ValueError,KeyError,TypeError) as exc:
             if req["method"]=="POST" and explicit:
                 self.denied = str(exc) if isinstance(exc,ResearchError) else "Invalid search request"

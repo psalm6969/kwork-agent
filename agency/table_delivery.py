@@ -72,12 +72,15 @@ def verify_rows(sheets, proofs, archive, target, brief):
         if not isinstance(refs,list) or not 1<=len(refs)<=24:
             raise GuestError(f"Row {number}: missing or excessive citations")
         evidence = []
+        official = {}
         for ref in refs:
             url, quote = ref["url"],ref["quote"]
             page = archive.read(url)
             if not page or not isinstance(quote,str) or not 12<=len(quote)<=1200 or quote not in page[0]:
                 raise GuestError(f"Row {number}: unverified excerpt")
             evidence.append(dict(url=url,quote=quote,sha256=page[1]))
+            if (urlsplit(url).hostname or "").endswith(".nalog.ru"):
+                official[url] = page[0]
         text = "\n".join(x["quote"] for x in evidence)
         for idx,kind in identifiers.items():
             value = row[idx]
@@ -86,10 +89,12 @@ def verify_rows(sheets, proofs, archive, target, brief):
                 raise GuestError(f"Row {number}: invalid, duplicate or unsupported {kind}")
             seen.add((kind,value.lower()))
             if kind=="inn" and re.search("ЕГРЮЛ",brief,re.I):
-                if len(value)!=10 or not any((urlsplit(x["url"]).hostname or "").endswith(".nalog.ru")
+                negative = r"не\s*действ|ликвидац|реорганизац|прекра[тщ]"
+                status = r"\b(?:статус|состояние)(?:\s+(?:юридического лица|организации|юрлица|ЮЛ))?\s*[:—-]\s*действующ(?:ее|ая|ий)\b"
+                if len(value)!=10 or not any(x["url"] in official
                            and re.search(r"(?<!\d)"+value+r"(?!\d)",x["quote"])
-                           and re.search(r"\bдействующ",x["quote"],re.I)
-                           and not re.search(r"не\s*действ|ликвидац|реорганизац|прекра[тщ]",x["quote"],re.I)
+                           and re.search(status,x["quote"],re.I)
+                           and not re.search(negative,official[x["url"]],re.I)
                            for x in evidence):
                     raise GuestError(f"Row {number}: current official registry status not verified")
         for i,cell in enumerate(row):
