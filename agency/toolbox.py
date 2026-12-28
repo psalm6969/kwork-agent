@@ -44,6 +44,8 @@ class Toolbox:
         self.fixed_query = None if public else topic
         self.proc = None
         self.calls = 0
+        self.tool_bytes = 0
+        self.checkpoint = None
         self.reader = PublicResearch(set())
         self.reader.page_budget = 8<<20
         self.hits, self.evidence = {}, {}
@@ -164,6 +166,10 @@ class Toolbox:
             raise GuestError("Tool unavailable")
         if name == "terminal":
             code, text = await self.execute(["sh","-c",args["command"]],1<<20)
+            if self.checkpoint and self.archive:
+                tree = await self.snapshot()
+                self.guard()
+                self.archive.save_workspace(self.checkpoint,tree)
             budget = min(48000,12000+len(self.tree)*256)
             if len(text)>budget:
                 text = text[:budget//2]+"\n[truncated; page with sed]\n"+text[-budget//2:]
@@ -178,7 +184,7 @@ class Toolbox:
         if name == "search":
             if self.fixed_query and args["query"] != self.fixed_query:
                 raise GuestError("Private project: only the cleared suggested_topic is allowed")
-            key = " ".join(args["query"].lower().split())
+            key = " ".join(args["query"].casefold().split())
             if key in self.queries:
                 return self.queries[key]
             from .privacy import has_credentials
@@ -188,9 +194,10 @@ class Toolbox:
                 raise GuestError("Search budget exhausted. Report shortfall")
             self.search_count += 1
             data = await discover(self.model,args["query"])
+            new = [r for r in data["sources"] if r["url"] not in self.hits]
             self.hits.update({r["url"]:r for r in data["sources"]})
             self.reader.hosts = frozenset(urlsplit(url).hostname for url in self.hits)
-            compact = [{"url":r["url"],"excerpt":r["snippet"][:150]} for r in data["sources"][:16]]
+            compact = [{"url":r["url"],"excerpt":r["snippet"][:100]} for r in (new or data["sources"])[:12]]
             result = json.dumps(compact,ensure_ascii=False)
             if compact:
                 self.queries[key] = result
@@ -298,6 +305,7 @@ class Toolbox:
                 items = [dict(type="inputImage",imageUrl="data:image/png;base64,"+base64.b64encode(img).decode()) for img in result]
             else:
                 items = [dict(type="inputText",text=result)]
+            self.tool_bytes += sum(len(item.get("text","").encode()) for item in items)
             return dict(success=True,contentItems=items)
         except CodexLimitError:
             raise

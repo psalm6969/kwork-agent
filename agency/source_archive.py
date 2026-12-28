@@ -17,6 +17,24 @@ class SourceArchive:
               PRIMARY KEY(scope,url,day))""")
             db.execute("""CREATE TABLE IF NOT EXISTS public_search(
               scope TEXT, query TEXT, day TEXT, hits TEXT, PRIMARY KEY(scope,query,day))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS public_workspace(
+              scope TEXT, step TEXT, digest TEXT, snapshot BLOB, PRIMARY KEY(scope,step))""")
+
+    def save_workspace(self, step, tree):
+        raw = json.dumps(tree,ensure_ascii=False,sort_keys=True).encode()
+        if len(raw)>24<<20:
+            raise ResearchError("Workspace too large")
+        self.store.write("INSERT OR REPLACE INTO public_workspace VALUES(?,?,?,?)",
+                         (self.scope,step,sha256(raw).hexdigest(),raw))
+
+    def workspace(self, step):
+        rows = self.store.query("SELECT snapshot,digest FROM public_workspace WHERE scope=? AND step=?",
+                                (self.scope,step))
+        if rows:
+            raw = rows[0]["snapshot"]
+            if sha256(raw).hexdigest()!=rows[0]["digest"]:
+                raise ResearchError("Workspace checkpoint changed")
+            return json.loads(raw)
 
     def searches(self):
         return {row["query"]:json.loads(row["hits"]) for row in self.store.query(

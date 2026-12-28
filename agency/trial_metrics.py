@@ -27,7 +27,7 @@ def summarize(db):
                           actual_effort=usage.get("actual_effort"),session=row["thread_id"],pid=row["pid"],
                           start=row["started_at"],end=row["ended_at"],state=row["state"],
                           seconds=seconds(row["started_at"],row["ended_at"]),tools=usage.get("tool_calls"),
-                          http_attempts=usage.get("http_attempts"),**tokens))
+                          http_attempts=usage.get("http_attempts"),tool_text_bytes=usage.get("tool_text_bytes"),**tokens))
     def total(key):
         if all(c[key] is not None for c in calls):
             return sum(c[key] for c in calls)

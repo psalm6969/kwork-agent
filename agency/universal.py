@@ -180,24 +180,38 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                 async def propose(_):
                     if box.tree != current:
                         await box.reset(current)
+                    if public and archive:
+                        box.checkpoint = root+"/"+prefix
+                        saved = archive.workspace(box.checkpoint)
+                        if saved is not None:
+                            from .project_runtime import validate
+                            restored = validate(saved) if saved else {}
+                            if label!="lead" and any(e["path"] not in job["paths"] for e in changes(current,restored)):
+                                raise CodexError("Checkpoint outside assignment")
+                            await box.reset(restored)
                     session = await session_factory()
                     recovered = {}
-                    if public and step == 0 and box.queries:
+                    first_turn = step==0 or not getattr(session,"has_work_context",False)
+                    if public and first_turn and box.queries:
                         recovered["saved_pages"] = sorted(box.archive.saved_urls())[:32]
                         recovered["saved_searches"] = [
-                            {"query":query,"hits":json.loads(value)[:8]}
+                            {"query":query,"urls":[hit["url"] for hit in json.loads(value)[:5]]}
                             for query,value in [(k,v) for k,v in box.queries.items()
                                                 if not k.startswith("links:")][-4:]]
                         recovered["resume"] = ("These are earlier tool results for this order. "
                                                "Read saved_pages first with page/find. Use cached URLs before new searches. "
                                                "Snippets are unverified and cannot prove a claim.")
-                    action = await guarded(session.ask({**context,**recovered,"files":public_tree(current),"plan":plan,
+                    # A continuing thread already has the brief and plan in its first turn.
+                    payload = context if first_turn else {"public_search":public}
+                    action = await guarded(session.ask({**payload,**recovered,"files":public_tree(box.tree),
+                        "plan":plan if first_turn else {"criteria":plan["criteria"]},
                         "assignment":job,"previous":history[-2:],
                         "task":"MANDATORY: call the terminal tool now to inspect, create, edit and test files directly under /work. "
                         "The terminal is persistent. Only change assigned paths as a worker. "
                         "Use preview to inspect rendered web work and correct defects. "
                         "When public research is enabled, search and check quotes with page. Try alternative sources on failure. "
                         "Return finish=true and reproducible offline tests (argv and stdin) when ready."}, ACTION),guard)
+                    session.has_work_context = True
                     if box.proc:
                         action["edits"] = changes(current,await box.snapshot())
                     action.setdefault("edits",[])
