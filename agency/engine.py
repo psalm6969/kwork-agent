@@ -373,7 +373,7 @@ class Agency:
             later = self.defer_quota(exc)
             self.store.finish(task["id"], "pending", "Ожидание доступности Codex", later)
             if isinstance(exc,QuotaReadError):
-                self.store.event("Связь с Codex", "Чтение квоты не удалось. Повтор через 20 секунд.")
+                self.store.event("Диагностика Codex", f"Состояние {exc.reason}. Проверка после {later}")
             else:
                 self.store.event("Лимит Codex", "Очередь сохранена. Проверка доступности после паузы.")
         except RolePaused as exc:
@@ -397,6 +397,9 @@ class Agency:
     async def process_batch(self):
         settings = self.store.settings()
         limit = self.store.active_limit(settings)
+        # Establish the provider state before other workers claim AI jobs.
+        # Local jobs stay eligible even when the first check fails.
+        gated = isinstance(self.codex,Codex) and self.intelligent and not self.codex.has_fresh_quota()
 
         async def worker():
             processed = False
@@ -405,7 +408,15 @@ class Agency:
             return processed
 
         async with asyncio.TaskGroup() as group:
-            tasks = [group.create_task(worker()) for _ in range(limit)]
+            tasks = []
+            if gated:
+                self.codex._quota_ready.clear()
+                first = group.create_task(self.process_one({"order"}))
+                tasks.append(first)
+                ready = group.create_task(self.codex._quota_ready.wait())
+                await asyncio.wait({first,ready},return_when=asyncio.FIRST_COMPLETED)
+                ready.cancel()
+            tasks.extend(group.create_task(worker()) for _ in range(limit-len(tasks)))
         if any(task.result() for task in tasks):
             return True
         return await self.process_one({"analyze"})

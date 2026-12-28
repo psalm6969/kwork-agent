@@ -204,7 +204,7 @@ def test_scheduler_defers_orders_until_quota_is_known(tmp_path, monkeypatch):
             probes.append(clock.point)
             if len(probes) <= 2:
                 return {}
-            return {"limit_reached": False, "quota": {"primary": {"used_percent": 0}}}
+            return {"subscription_only": True, "limit_reached": False, "quota": {"primary": {"used_percent": 0}}}
 
         async def _invoke(self, args, **kwargs):
             from pathlib import Path

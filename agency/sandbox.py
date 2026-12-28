@@ -732,6 +732,12 @@ class SandboxRun:
             await asyncio.sleep(min(5, max(0.001, delay)))
 
     async def run_market(self, *, steps=60, on_progress=None, wait_quota=True, pilot_only=False, assess_only=False):
+        if isinstance(self.agency.codex,Codex):
+            async with self.agency.codex.probe_scope():
+                return await self._run_market(steps,on_progress,wait_quota,pilot_only,assess_only)
+        return await self._run_market(steps,on_progress,wait_quota,pilot_only,assess_only)
+
+    async def _run_market(self,steps,on_progress,wait_quota,pilot_only,assess_only):
         db, agency = self.store, self.agency
         def states():
             return {r["case_id"]: r["stage"] for r in db.query("SELECT case_id,stage FROM sandbox_session")}

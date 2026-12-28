@@ -17,6 +17,7 @@ class Session:
         self.thread = self.turn = None
         self.seq = 0
         self.tools = None
+        self.stderr_reason = None
         self.audit = dict(requested_model=pair[0], requested_effort=pair[1],actual_model=None,actual_effort=None)
 
     async def send(self, method, params, request=True):
@@ -35,9 +36,13 @@ class Session:
             except TimeoutError:
                 continue
             if not raw:
-                raise CodexError("App Server disconnected")
+                if self.stderr_task:
+                    await self.stderr_task
+                raise CodexError("App Server disconnected: "+(self.stderr_reason or "startup_error"))
             msg = json.loads(raw)
             method, data = msg.get("method"), msg.get("params", {})
+            if method in {"account/updated","account/rateLimits/updated"}:
+                self.model.notification(msg)
             if method == "item/tool/call" and self.tools and completed:
                 if data["threadId"] != self.thread or data["turnId"] != self.turn:
                     raise CodexError("Unexpected tool context")
@@ -66,7 +71,10 @@ class Session:
                 error = msg.get("error") or data.get("error") or {}
                 if any(k in str(error).lower() for k in ("usage limit", "usagelimit", "rate limit")):
                     raise CodexLimitError("Provider limit")
-                raise CodexError(str(error.get("code", "RPC error")) + ": " + str(error.get("message",""))[:180])
+                from .codex_probe import classify
+                code = error.get("code")
+                raise CodexError(f"App Server {code if type(code) is int else 'RPC'} "
+                                 + classify(str(error.get("message",""))))
             if msg.get("id") == self.seq and not completed:
                 return msg["result"]
             if method == "thread/tokenUsage/updated":
@@ -82,6 +90,13 @@ class Session:
         await self.send(method, params)
         return await self.receive()
 
+    async def drain_stderr(self):
+        from .codex_probe import classify
+        while block := await self.proc.stderr.read(4096):
+            reason = classify(block.decode("utf8","replace"))
+            if reason!="unavailable":
+                self.stderr_reason = reason
+
     @asynccontextmanager
     async def open(self):
         self.guard()
@@ -91,7 +106,8 @@ class Session:
                 *command(), "app-server", "--stdio", "--forced-login-method", "chatgpt",
                 "--disable", "shell_tool", "--disable", "plugins", "--disable", "browser_use",
                 cwd=root, env=environment(), stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=4<<20)
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, limit=4<<20)
+            self.stderr_task = asyncio.create_task(self.drain_stderr())
             try:
                 async with asyncio.timeout(35):
                     await self.rpc("initialize", {"clientInfo":{"name":"agency","version":"1"},
@@ -121,6 +137,7 @@ class Session:
                 except TimeoutError:
                     self.proc.kill()
                     await self.proc.wait()
+                await self.stderr_task
 
     async def reserve(self):
         await self.lease.enter_async_context(self.model._slots)
@@ -140,9 +157,7 @@ class Session:
             quota = await model.quota()
             if quota.get("read_error"):
                 from .codex import QuotaReadError
-                raise QuotaReadError()
-            if not quota.get("quota"):
-                quota = await model.inspect(read_quota=True)
+                raise QuotaReadError(quota.get("status","unavailable"))
             blocked, reset = official_limit(quota)
             if (blocked or not quota.get("subscription_only") or not quota.get("quota")
                     or quota.get("limit_reached") is not False or not await model.check_login()):
@@ -154,6 +169,7 @@ class Session:
             update = lambda **kw: journal.codex_update(run, **kw)
             self.usage, self.output = {}, ""
             previous_calls = self.tools.calls if self.tools else 0
+            previous_bytes = getattr(self.tools,"tool_bytes",0)
             reader = getattr(self.tools,"reader",None)
             previous_http = reader.http_attempts if reader else 0
             state = "interrupted"
@@ -178,6 +194,7 @@ class Session:
                 update(ended_at=utc_stamp(), state=state, usage=json.dumps({
                     **self.usage, **self.audit, "turn_id":self.turn, "routing":self.reason,
                     "tool_calls":self.tools.calls-previous_calls if self.tools else 0,
+                    "tool_text_bytes":getattr(self.tools,"tool_bytes",0)-previous_bytes,
                     "http_attempts":reader.http_attempts-previous_http if reader else 0}))
                 if state == "done":
                     self.turn = None

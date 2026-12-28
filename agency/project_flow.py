@@ -102,7 +102,7 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
             quota = await worker.model.quota()
             if quota.get("read_error"):
                 from .codex import QuotaReadError
-                raise QuotaReadError()
+                raise QuotaReadError(quota.get("status","unavailable"))
             blocked, reset = official_limit(quota)
             if (blocked or not quota.get("quota") or quota.get("limit_reached") is not False
                     or db.settings()["ai_paused_until"] > now()):

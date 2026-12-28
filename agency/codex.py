@@ -36,8 +36,9 @@ class CodexLimitError(CodexError):
 
 class QuotaReadError(CodexLimitError):
     """No confirmed subscription snapshot. A failed read does not imply exhaustion."""
-    def __init__(self):
-        super().__init__("Не получен ответ сервиса лимитов Codex", launched=False)
+    def __init__(self, reason="unavailable"):
+        self.reason = reason
+        super().__init__("Не получен ответ сервиса лимитов Codex ("+reason+")", launched=False)
 
 
 @dataclass(frozen=True)
@@ -171,6 +172,7 @@ class Codex:
         self.timeout = timeout
         self.use_full_quota = use_full_quota
         self._quota_cache = None
+        self._quota_ready = asyncio.Event()
         if not 1 <= concurrency <= 16:
             raise ValueError("Codex concurrency must be between 1 and 16")
         self._slots = asyncio.Semaphore(concurrency)
@@ -178,6 +180,10 @@ class Codex:
         self.slot_dir = CODEX_SLOTS
         self.daily_limit = None  # legacy constructor argument, no local daily cap
         self._quota_lock = asyncio.Lock()
+        self._probe_lock = asyncio.Lock()
+        self._probe = None
+        self._probe_scope = False
+        self.diagnostics = []
         self._login_lock = asyncio.Lock()
         self._login_ok_by = 0
         self.journal = journal
@@ -259,88 +265,102 @@ class Codex:
                 self._login_ok_by = time.monotonic() + 120
             return authenticated
 
+    @asynccontextmanager
+    async def probe_scope(self):
+        """One lazily initialized read-only subprocess per worker lifetime."""
+        outer = self._probe_scope
+        self._probe_scope = True
+        try:
+            yield
+        finally:
+            if not outer:
+                self._probe_scope = False
+                await self._close_probe()
+
+    async def _close_probe(self):
+        probe,self._probe = self._probe,None
+        if probe:
+            await probe.close()
+
+    def notification(self, event):
+        method = event.get("method")
+        if method == "account/updated":
+            self._quota_ready.clear()
+            self._login_ok_by = 0
+            self._quota_cache = None
+        elif method == "account/rateLimits/updated":
+            self._quota_ready.clear()
+            from .codex_probe import limits
+            bucket = event.get("params",{}).get("rateLimits",{})
+            snapshot = limits(bucket)
+            # A notification must never extend positive permission without a fresh subscription check.
+            self._quota_cache = (time.monotonic(),snapshot) if snapshot["status"]=="exhausted" else None
+
     async def inspect(self, *, cwd=None, read_quota=False):
-        """Read catalog/quota through documented App Server RPCs without inference."""
-        try:
-            process = await asyncio.create_subprocess_exec(
-                *command(), "app-server", "--stdio", env=environment(),
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            )
-        except OSError:
-            raise CodexError("App Server недоступен") from None
-
-        async def send(method, params=None, request_id=None):
-            message = {"method": method}
-            if request_id is not None:
-                message["id"] = request_id
-            if params is not None:
-                message["params"] = params
-            process.stdin.write((json.dumps(message) + "\n").encode())
-            await process.stdin.drain()
-            if request_id is None:
-                return {}
-            while line := await process.stdout.readline():
-                try:
-                    reply = json.loads(line)
-                except (ValueError, UnicodeError):
-                    continue
-                if reply.get("id") == request_id:
-                    if "error" in reply:
-                        raise CodexError(f"App Server {method} failed ({reply['error'].get('code')})")
-                    return reply.get("result", {})
-            raise CodexError("App Server закрыл соединение")
-
-        try:
-            async with asyncio.timeout(14):
-                await send("initialize", {"clientInfo": {"name": "kwork-agency", "version": "0.1.0"}}, 1)
-                await send("initialized")
+        from .codex_probe import Probe, ProbeError, limits
+        async with self._probe_lock:
+            try:
+                if self._probe is None or self._probe.process.returncode is not None:
+                    await self._close_probe()
+                    self._probe = Probe(self)
+                    await self._probe.start()
                 result = {}
                 if cwd:
-                    reply = await send("skills/list", {"cwds": [str(cwd)], "forceReload": True}, 2)
+                    reply = await self._probe.rpc("skills/list",{"cwds":[str(cwd)],"forceReload":True})
                     result["skills"] = [
-                        skill["name"] for group in reply.get("data", []) for skill in group.get("skills", [])
-                        if skill.get("enabled") and (self.skills_root / skill["name"] / "SKILL.md").is_file()
-                    ]
+                        skill["name"] for group in reply.get("data",[]) for skill in group.get("skills",[])
+                        if skill.get("enabled") and (self.skills_root / skill["name"] / "SKILL.md").is_file()]
                 if read_quota:
-                    reply = await send("account/rateLimits/read", request_id=3)
-                    bucket = reply.get("rateLimits") or {}
-                    credits = bucket.get("credits") or {}
-                    result["subscription_only"] = (credits.get("hasCredits") is False and
-                                                   credits.get("unlimited") is False)
-                    result["quota"] = {
-                        name: {"used_percent": item.get("usedPercent"), "resets_at": item.get("resetsAt")}
-                        for name in ("primary", "secondary")
-                        if isinstance(item := bucket.get(name), dict) and isinstance(item.get("usedPercent"), (int, float))
-                    }
-                    result["limit_reached"] = bucket.get("rateLimitReachedType") is not None
+                    reply = await self._probe.rpc("account/rateLimits/read")
+                    result.update(limits(reply.get("rateLimits") or {}))
+                    self._quota_cache = (time.monotonic(),result) if result["quota"] or result["limit_reached"] else None
                 return result
-        except (TimeoutError, BrokenPipeError, ConnectionError):
-            raise CodexError("App Server не ответил на диагностический запрос") from None
-        finally:
-            if process.stdin:
-                process.stdin.close()
-            try:
-                await asyncio.wait_for(process.wait(), 3)
-            except TimeoutError:
-                process.kill()
-                await process.wait()
+            except ProbeError as exc:
+                if read_quota:
+                    self._quota_cache = None
+                    self._quota_ready.clear()
+                if exc.kind not in {"network_error","unavailable"} or not self._probe.process:
+                    await self._close_probe()
+                raise
+            except BaseException:
+                await self._close_probe()
+                raise
+            finally:
+                if not self._probe_scope:
+                    await self._close_probe()
+
+    def has_fresh_quota(self):
+        if not self._quota_cache:
+            return False
+        captured, snapshot = self._quota_cache
+        return (time.monotonic()-captured < 90 and
+                not any((v.get("resets_at") or float("inf"))<=time.time()
+                        for v in snapshot.get("quota",{}).values()))
 
     async def quota(self):
+        from .codex_probe import ProbeError
         async with self._quota_lock:
-            if self._quota_cache is None or time.monotonic() - self._quota_cache[0] > 30:
+            if self.has_fresh_quota():
+                return self._quota_cache[1]
+            self._quota_ready.clear()
+            async with self.probe_scope():
                 for attempt in range(3):
+                    self.guard()
                     try:
                         result = await self.inspect(read_quota=True)
-                    except CodexError:
-                        result = {"read_error":True}
-                        if attempt < 2:
-                            await asyncio.sleep(1+attempt)
+                    except CodexError as exc:
+                        reason = exc.kind if isinstance(exc,ProbeError) else "unavailable"
+                        result = {"read_error":True,"status":reason}
                     if result.get("quota") or result.get("limit_reached"):
+                        self._quota_cache = time.monotonic(), result
+                        if result.get("subscription_only") is True and not official_limit(result)[0]:
+                            self._quota_ready.set()
+                        return result
+                    if result.get("status") in {"auth_error","startup_error","sqlite_open","access_denied"}:
                         break
-                if not result.get("quota"):
-                    return result
-                self._quota_cache = time.monotonic(), result
-            return self._quota_cache[1]
+                    if attempt < 2:
+                        await asyncio.sleep(1+attempt)
+                return {**result,"read_error":True}
 
     @asynccontextmanager
     async def host_slot(self):
@@ -409,15 +429,15 @@ class Codex:
         with tempfile.TemporaryDirectory(prefix="kwork-codex-") as scratch:
             root = Path(scratch)
             if not await self.check_login():
-                raise CodexError("Codex CLI не авторизован через ChatGPT")
+                raise CodexError("auth_error: Codex CLI не авторизован через ChatGPT")
             quota = await self.quota()
             if quota.get("read_error"):
-                raise QuotaReadError()
-            if quota.get("subscription_only") is not True:
-                raise CodexLimitError("Subscription-only usage not verified", launched=False)
+                raise QuotaReadError(quota.get("status","unavailable"))
             blocked, reset = official_limit(quota)
             if blocked:
                 raise CodexLimitError("Официальный лимит Codex исчерпан", retry_at=reset, launched=False)
+            if quota.get("subscription_only") is not True:
+                raise CodexLimitError("Subscription-only usage not verified", launched=False)
             if not quota.get("quota") or quota.get("limit_reached") is not False:
                 raise CodexLimitError("Не удалось проверить квоту подписки", launched=False)
             (root / "schema.json").write_text(json.dumps(schema), encoding="utf-8")

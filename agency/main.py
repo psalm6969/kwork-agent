@@ -56,6 +56,13 @@ def single_worker(state=STATE):
 
 
 async def scheduler(agency, telegram=None):
+    if isinstance(agency.codex,Codex):
+        async with agency.codex.probe_scope():
+            return await _scheduler(agency,telegram)
+    return await _scheduler(agency,telegram)
+
+
+async def _scheduler(agency,telegram):
     loop = asyncio.get_running_loop()
     stages = StageRetries(agency)
     last_backup = 0
