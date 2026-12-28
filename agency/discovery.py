@@ -56,7 +56,8 @@ def bound_quote(text, name, fact):
         start = match.end() - len(fact)
         if re.match(prefix, fact, re.I):
             return fact
-        if re.match(r"^В\s+\d{4}\s+году,?\s+" + prefix, fact, re.I):
+        if re.match(r"^(?:(?:В|С)\s+\d{4}\s+год[ау]|(?:Since|In)\s+\d{4}|"
+                    r"Founded in \d{4}|Established in \d{4}),?\s+" + prefix, fact, re.I):
             return fact
         if not start or text[start-1] != "\n":
             continue
@@ -66,7 +67,7 @@ def bound_quote(text, name, fact):
             continue
         if re.match(r"^(?:Музей(?!\s+[А-ЯЁ])|Учреждение|Организация|Компания|Завод|Библиотека|Театр|"
                     r"Основан[ао]?|Открыт[ао]?|Создан[ао]?|Founded|Established|The museum|"
-                    r"Датой основания|Общая площадь территории|Один из крупнейших)\b", fact):
+                    r"The company|The organization|The institution|Датой основания|Общая площадь территории)\b", fact):
             return heading + "\n" + fact
     return None
 
@@ -77,10 +78,10 @@ def candidates(pages):
     for url, (text, _) in pages.items():
         lines = text.splitlines()
         for heading, body in zip(lines, lines[1:]):
-            if not 5 <= len(heading) <= 120 or not re.search(r"\b(?:музей|галерея|museum|gallery)\b",heading,re.I):
+            if not 5 <= len(heading) <= 120:
                 continue
             name = re.sub(r"^\d{1,3}\.\s+", "", heading).split(",")[0].strip()
-            if not re.fullmatch(r"[А-ЯЁA-Z][\w .«»\-]+", name) or name.endswith("."):
+            if not name or not name[0].isupper() or not re.fullmatch(r"[\w .«»\-]+",name) or name.endswith("."):
                 continue
             sentence = re.split(r"(?<=[.!?])\s+",body,maxsplit=1)[0]
             if 16 <= len(sentence) <= 600 and bound_quote(heading+"\n"+body,name,sentence):
@@ -136,7 +137,7 @@ async def research(box, topic, count, *, previous=()):
     text = {"type":"string"}
     schema = object_schema({"rows":{"type":"array","items":object_schema(
         {"name":text,"fact":text,"url":text})}})
-    if not 1<=count<=100 or has_credentials(topic):
+    if not 1<=count<=1000 or has_credentials(topic):
         raise ResearchError("Invalid public brief")
     rows = {re.sub(r"\W+","",r["name"].casefold()):r for r in box.confirmed(previous)}
     if len(rows) >= count:
@@ -145,8 +146,10 @@ async def research(box, topic, count, *, previous=()):
         agent = Session(box.model,route("research"),box.guard,"Evidence selection across sources")
         agent.tools = box
         async with agent.open():
-            for attempt in range(2):
-                request = dict(topic=topic,remaining=count-len(rows),exclude=list(rows),
+            stalled = 0
+            for attempt in range(2*((count+19)//20)):
+                before = len(rows)
+                request = dict(topic=topic,remaining=min(20,count-len(rows)),exclude=list(rows)[-40:],
                     task="Use find on available URLs first. If needed, use one batch search. Read source content. "
                     "Use alternative sources or substitute candidates if unavailable. "
                     "Copy one complete verbatim sentence including final punctuation. Use the exact "
@@ -169,5 +172,8 @@ async def research(box, topic, count, *, previous=()):
                 for row in result["rows"]:
                     rows.setdefault(re.sub(r"\W+","",row["name"].casefold()),row)
                 if len(rows)>=count:
+                    break
+                stalled = stalled + 1 if len(rows)==before else 0
+                if stalled >= 2:
                     break
     return dict(rows=list(rows.values())[:count],missing=max(0,count-len(rows)))

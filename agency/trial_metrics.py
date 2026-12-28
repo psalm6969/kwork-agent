@@ -35,12 +35,16 @@ def summarize(db):
     buyers = [dict(r) for r in db.execute("SELECT case_id,revision,stage FROM sandbox_session")]
     count = len(buyers)
     accepted = sum(b["stage"]=="accepted" for b in buyers)
+    orders = [dict(r) for r in db.execute("SELECT id,status FROM orders")]
     start,end = db.execute("SELECT min(created_at),max(created_at) FROM events").fetchone()
     tokens = total("input")+total("output") if None not in (total("input"),total("output")) else None
     return dict(calls=calls,model_calls=len(calls),tokens=tokens,cached=total("cached"),
+                orders=orders,order_success_rate=accepted/len(orders) if orders and len(orders)==count else None,
+                timeline=[dict(r) for r in db.execute("SELECT created_at,label FROM events ORDER BY id")],
+                first_attempt_success=None,repeatability=None,
                 observed_tool_calls=sum(c["tools"] or 0 for c in calls),elapsed_event_seconds=seconds(start,end),
                 workers=[job for plan in plans if isinstance(plan,dict) for job in plan.get("workers",[])],
-                statuses=buyers,acceptance_rate=accepted/count if count else None,
+                statuses=buyers,accepted_per_listing=accepted/count if count else None,
                 tokens_per_accepted=tokens/accepted if accepted and tokens is not None else None,
                 corrections=sum(max(0,b["revision"]-1) for b in buyers),
                 manual_interventions=None,fully_autonomous_rate=None,false_acceptance_rate=None,

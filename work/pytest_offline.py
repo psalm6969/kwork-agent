@@ -218,6 +218,11 @@ def install(base_temp=None):
             raise AssertionError("Use pytest temporary storage or a new work/test-* directory")
         roots.append(path)
     _sockets()
+    # The dedicated Windows downloader has its own interpreter and socket module.
+    from agency.research import PublicResearch, ResearchError
+    def offline_fetcher(*args, **kwargs):
+        raise ResearchError("Offline test: Research network disabled")
+    PublicResearch._external = offline_fetcher
     _sync_browser(roots)
     _async_browser(roots)
     _installed = True

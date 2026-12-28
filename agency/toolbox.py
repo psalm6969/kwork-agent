@@ -2,7 +2,7 @@
 import asyncio
 import base64
 import json
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urljoin, urldefrag
 import re
 
 from . import web_qa
@@ -66,7 +66,8 @@ class Toolbox:
                 tool("search","Live public Web Search. Reformulate on errors. Never include private data.",{"query":TEXT}),
                 tool("find","Read short passages around a keyword in up to 8 search URLs. Use page for more.",{
                     "urls":{"type":"array","items":TEXT},"term":TEXT}),
-                tool("page","Read a discovered URL. Pass exact public quote to record evidence, empty to inspect.",
+                tool("page","Read a discovered URL. Pass exact public quote to record evidence, empty to inspect. "
+                     "The first page also lists same-host links for further verification.",
                      {"url":TEXT,"quote":TEXT,"offset":{"type":"integer"}})]
 
     async def __aenter__(self):
@@ -205,11 +206,9 @@ class Toolbox:
                     clips = []
                     for i in positions:
                         start = max(0,i-200)
-                        if start:
-                            start = text.find("\n",start,i) + 1 or i
-                            if start == i:
-                                continue
-                        clips.append(text[start:i+400])
+                        # Preserve adjacency without inventing a sentence boundary on truncation.
+                        clips.append(("…" if start else "") + text[start:i+400] +
+                                     ("…" if i+400 < len(text) else ""))
                     clips = clips or [text[:600]]
                     if len(self.passages) >= 64:
                         self.passages.pop(next(iter(self.passages)))
@@ -225,8 +224,22 @@ class Toolbox:
         if url not in self.pages:
             saved = self.archive.read(url) if self.archive else None
             if not saved:
-                _,digest,raw = await asyncio.to_thread(self.reader.fetch,url)
+                parsed,digest,raw = await asyncio.to_thread(self.reader.fetch,url)
                 self.guard()
+                if self.archive:
+                    links = {}
+                    for href,label,_ in parsed.links:
+                        try:
+                            link = urldefrag(urljoin(url,href)).url
+                            if link==url or self.reader._validate(link).hostname!=urlsplit(url).hostname:
+                                continue
+                            links[link] = label[:80]
+                        except (ResearchError,ValueError):
+                            continue
+                        if len(links)>=40:
+                            break
+                    self.archive.remember("links:"+url,[{"url":u,"excerpt":v} for u,v in links.items()])
+                    self.hits.update({u:{"url":u} for u in links})
                 saved = (await asyncio.to_thread(self.archive.save,url,raw) if self.archive else
                          (await asyncio.to_thread(extract,raw,blocks=True),digest))
             text,digest = saved
@@ -239,13 +252,15 @@ class Toolbox:
         match = 16 <= len(quote)<=2000 and quote in text
         if match:
             self.evidence[url] = {"quote":quote,"sha256":digest}
-        if match:
             return "Verified exact quote."
         if quote:
             pos = text.casefold().find(quote[:32].casefold())
             if pos >= 0:
                 off = max(0,pos-120)
-        return json.dumps(dict(verified=False,text=text[off:off+1300],offset=off,length=len(text)),ensure_ascii=False)
+        result = dict(verified=False,text=text[off:off+1300],offset=off,length=len(text))
+        if self.archive and off==0:
+            result["links"] = self.archive.links(url)[:16]
+        return json.dumps(result,ensure_ascii=False)
 
     def confirmed(self, rows):
         """Only literal, entity-bound claims. Do not silently accept richer paraphrases."""
@@ -269,8 +284,8 @@ class Toolbox:
             seen.add(key)
             kept.append(dict(name=name,fact=fact,url=url,sha256=digest))
             evidence = self.evidence.get(url)
-            if evidence and evidence["sha256"] == digest and quote not in evidence["quote"].split("\n\n"):
-                quote = evidence["quote"] + "\n\n" + quote
+            if evidence and evidence["sha256"] == digest:
+                quote = "\n\n".join(dict.fromkeys([*evidence["quote"].split("\n\n"),quote]))
             self.evidence[url] = dict(quote=quote,sha256=digest)
         return kept
 
@@ -288,4 +303,5 @@ class Toolbox:
             raise
         except (CodexError, GuestError, ResearchError, OSError, ValueError, KeyError, TypeError) as exc:
             self.guard()
-            return dict(success=False,contentItems=[dict(type="inputText",text=str(exc)[:400])])
+            return dict(success=False,contentItems=[dict(type="inputText",text=json.dumps(
+                dict(error=type(exc).__name__,detail=str(exc)[:400]),ensure_ascii=False))])

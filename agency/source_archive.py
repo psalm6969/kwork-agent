@@ -27,6 +27,11 @@ class SourceArchive:
             self.store.write("INSERT OR IGNORE INTO public_search VALUES(?,?,?,?)",
                              (self.scope,query,date.today().isoformat(),json.dumps(hits)))
 
+    def links(self, url):
+        rows = self.store.query("SELECT hits FROM public_search WHERE scope=? AND query=? AND day=?",
+                                (self.scope,"links:"+url,date.today().isoformat()))
+        return json.loads(rows[0]["hits"]) if rows else []
+
     def save(self, url, raw):
         day = date.today().isoformat()
         with self.store.connection(immediate=True) as db:
