@@ -54,6 +54,27 @@ def test_claim_binding():
         dict(ok,fact=fact.replace("1920","1930")),ok,ok]) == [dict(ok,sha256="digest")]
 
 
+def test_claim_block_binding():
+    from agency.discovery import extract
+    tool = object.__new__(Toolbox)
+    tool.evidence = {}
+    name = "Северный музей"
+    fact = "Музей был основан в 1920 году."
+    html = f"<p>Другой раздел</p><h2>{name}</h2><p>{fact}</p><h2>Южный музей</h2><p>Музей открыт в 1930 году.</p>"
+    text = extract(html.encode(),blocks=True)
+    tool.pages = {"a":(text,"digest")}
+    row = dict(name=name, fact=fact, url="a")
+    assert not tool.confirmed([dict(row,fact="Музей открыт в 1930 году."),
+                               dict(row,fact=fact.replace("1920","1921")),
+                               dict(row,name="Южный музей")])
+    assert tool.confirmed([row]) == [dict(row,sha256="digest")]
+    assert tool.evidence["a"]["quote"] == name + "\n" + fact
+    tool.pages.clear()
+    tool.passages = {"a":([text],"digest")}
+    assert tool.confirmed([row])
+    assert not tool.confirmed([dict(row,url="b")])
+
+
 def test_fake_risk():
     job = dict(tier=6,paths=["a.py","b.py"],depends=[],justification=
                "Concurrent transaction risk orange football unrelated cosmic adventure yellow banana sunflower")

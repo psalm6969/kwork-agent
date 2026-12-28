@@ -7,7 +7,7 @@ import re
 
 from . import web_qa
 from .codex import CodexError, CodexLimitError, object_schema
-from .discovery import discover, extract
+from .discovery import bound_quote, discover, extract
 from .project_container import ContainerProject, IMAGE
 from .project_runtime import validate
 from .research import PublicResearch, ResearchError
@@ -48,6 +48,7 @@ class Toolbox:
         self.reader.page_budget = 8<<20
         self.hits, self.evidence = {}, {}
         self.pages, self.queries = {}, {}
+        self.passages = {}
         self.search_count = 0
         self.specs = [
             tool("terminal","Run POSIX shell in persistent /work. Inspect or edit files, build and test. "
@@ -190,7 +191,19 @@ class Toolbox:
                     await self.invoke("page",dict(url=url,offset=0,quote=""))
                     text,_ = self.pages[url]
                     positions = [m.start() for m in re.finditer(re.escape(args["term"][:80]),text,re.I)][:3]
-                    return [text[max(0,i-155):i+165] for i in positions] or [text[:350]]
+                    clips = []
+                    for i in positions:
+                        start = max(0,i-200)
+                        if start:
+                            start = text.find("\n",start,i) + 1 or i
+                            if start == i:
+                                continue
+                        clips.append(text[start:i+400])
+                    clips = clips or [text[:600]]
+                    if len(self.passages) >= 64:
+                        self.passages.pop(next(iter(self.passages)))
+                    self.passages[url] = (clips, self.pages[url][1])
+                    return clips
                 except (ResearchError, GuestError, OSError, KeyError, ValueError):
                     return "Unavailable. Select alternative."
             urls = list(dict.fromkeys(args["urls"][:8]))
@@ -200,13 +213,13 @@ class Toolbox:
             raise GuestError("Use a search result URL")
         if url not in self.pages:
             _,digest,raw = await asyncio.to_thread(self.reader.fetch,url)
-            text = await asyncio.to_thread(extract,raw)
+            text = await asyncio.to_thread(extract,raw,blocks=True)
             while self.pages and sum(len(p[0]) for p in self.pages.values())+len(text)>12_000_000:
                 del self.pages[next(iter(self.pages))]
             self.pages[url] = text,digest
         text,digest = self.pages[url]
         off = max(0,int(args["offset"]))
-        quote = " ".join(args["quote"].split())
+        quote = args["quote"].strip()
         match = 16 <= len(quote)<=2000 and quote in text
         if match:
             self.evidence[url] = {"quote":quote,"sha256":digest}
@@ -224,19 +237,22 @@ class Toolbox:
         for row in rows:
             name,fact,url = (row[k].strip() for k in ("name","fact","url"))
             key = re.sub(r"\W+","",name.casefold())
-            if len(key)<5 or key in seen or url not in self.pages or not 16<=len(fact)<=600:
+            if len(key)<5 or key in seen or not 16<=len(fact)<=600:
                 continue
-            text,digest = self.pages[url]
-            # Keep the whole extract, including negations and qualifiers, not a matching substring.
-            if not re.match(r'^[«"“]?'+re.escape(name)+r"(?!\w)",fact,re.I):
-                continue
-            if not re.search(r"(?:^|[.!?]\s+)"+re.escape(fact)+r"(?=\s|$)",text) or fact[-1] not in ".!?":
-                continue
-            if re.search(r"[!?]\s+|\.\s+[А-ЯA-Z][а-яa-z]{2}",fact):
+            if url in self.pages:
+                text,digest = self.pages[url]
+                quote = bound_quote(text,name,fact)
+            else:
+                clips,digest = getattr(self,"passages",{}).get(url,([],None))
+                quote = next((q for clip in clips if (q := bound_quote(clip,name,fact))),None)
+            if not quote:
                 continue
             seen.add(key)
             kept.append(dict(name=name,fact=fact,url=url,sha256=digest))
-            self.evidence[url] = dict(quote=fact,sha256=digest)
+            evidence = self.evidence.get(url)
+            if evidence and evidence["sha256"] == digest and quote not in evidence["quote"].split("\n\n"):
+                quote = evidence["quote"] + "\n\n" + quote
+            self.evidence[url] = dict(quote=quote,sha256=digest)
         return kept
 
     async def call(self, name, args):

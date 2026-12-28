@@ -9,6 +9,9 @@ import ipaddress
 import json
 import re
 import socket
+import os
+import subprocess
+from pathlib import Path
 import time
 from threading import Lock
 from .materials import publish
@@ -219,6 +222,33 @@ class PublicResearch:
         time.sleep(max(0,start-time.monotonic()))
         if getattr(self,"stopped",lambda:False)():
             raise ResearchError("Research paused")
+        if os.name == "nt":
+            return self._external(url)
+        return self._download(parsed)
+
+    def _external(self, url):
+        folder = Path(__file__).resolve().parents[1] / "work" / "research-fetcher"
+        payload = json.dumps([url, getattr(self, "page_budget", MAX_PAGE),
+                              getattr(self, "trace_network", False)]).encode()
+        try:
+            proc = subprocess.run(
+                [str(folder / "research-fetcher.exe")], cwd=folder,
+                env={"SystemRoot": os.environ["SystemRoot"]}, input=payload,
+                capture_output=True, timeout=40, check=True,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            header, body = proc.stdout.split(b"\n", 1)
+            status, mime, trace = json.loads(header)
+            if trace is not None:
+                self.worker_trace = trace
+            if status is None:
+                raise ResearchError(mime)
+            if len(body) > 8 << 20:
+                raise ResearchError("Ответ загрузчика слишком большой")
+            return status, mime, body
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            raise ResearchError(f"Research fetcher: {type(exc).__name__}") from None
+
+    def _download(self, parsed):
         try:
             addresses = socket.getaddrinfo(parsed.hostname, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
             candidates = sorted({result[4][0] for result in addresses})
