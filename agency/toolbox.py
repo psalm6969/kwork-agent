@@ -84,6 +84,7 @@ class Toolbox:
                          "Empty term lists recent sources. Use built-in Web Search for new queries.",{"term":TEXT}),
                     tool("browser","Inspect public HTML in an isolated browser. open: HTTPS URL, dom: CSS selector "
                          "or body, click: selector for a link or summary, screenshot: empty string. "
+                         "search: public text for a single same-origin GET search field. "
                          "Only validated documents, no scripts, submissions or external assets. "
                          "Use page to prove claims.",{"action":TEXT,"target":TEXT})]
             elif topic:
@@ -93,7 +94,7 @@ class Toolbox:
         self.guard()
         action = item.get("action") or {}
         query = " ".join((item.get("query") or action.get("url") or "").casefold().split())
-        if not query or len(query)>2048 or has_credentials(query):
+        if not query or len(query)>2048 or has_credentials(query) or "@" in query:
             raise CodexError("Invalid public search")
         self.search_count += 1
         hits = []
@@ -105,8 +106,9 @@ class Toolbox:
         if action.get("url") and action["url"].startswith("https://") and not has_credentials(action["url"]):
             hits.append({"url":action["url"],"excerpt":""})
         self.hits.update({row["url"]:row for row in hits})
-        self.queries[query] = json.dumps(hits,ensure_ascii=False)
-        self.archive.remember(query,hits)
+        if hits:
+            self.queries[query] = json.dumps(hits,ensure_ascii=False)
+            self.archive.remember(query,hits)
         self.stalled += 1
         if self.stalled >= 12:
             raise CodexError("No new checked sources across consecutive searches")
@@ -209,7 +211,10 @@ class Toolbox:
         if name == "terminal":
             code, text = await self.execute(["sh","-c",args["command"]],1<<20)
             if self.checkpoint and self.archive:
-                tree = await self.snapshot()
+                try:
+                    tree = await self.snapshot()
+                except GuestError as exc:
+                    raise GuestError(f"{exc}. Workspace not saved. Inspect and correct the file in /work before finishing.") from None
                 self.guard()
                 self.archive.save_workspace(self.checkpoint,tree)
             budget = min(48000,12000+len(self.tree)*256)

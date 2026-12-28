@@ -1,11 +1,23 @@
 """Read-only browser over verified public documents. Network access stays in PublicResearch."""
 import json
 from pathlib import Path
-from urllib.parse import urldefrag, urljoin
+from urllib.parse import urldefrag, urljoin, urlencode, urlsplit
 
 from playwright.async_api import Error, async_playwright
 
+from .privacy import has_credentials
 from .research import ResearchError
+
+
+def search_url(url, form, text):
+    if (form["method"] != "get" or not form["name"] or not text.strip()
+            or len(text)>300 or has_credentials(text) or "@" in text):
+        raise ResearchError("Only a public GET search field is supported")
+    base = urlsplit(url)
+    dest = urlsplit(urljoin(url,form["action"]))
+    if (dest.scheme,dest.netloc) != (base.scheme,base.netloc):
+        raise ResearchError("Search must stay on the current origin")
+    return dest._replace(query=urlencode({form["name"]:text}),fragment="").geturl()
 
 
 class Browser:
@@ -66,6 +78,15 @@ class Browser:
                 raise ResearchError("Open a public document first")
             elif action == "screenshot":
                 return [await self.page.screenshot(timeout=5000)]
+            elif action == "search":
+                field = self.page.locator('input[type="search"]:visible')
+                if await field.count() != 1:
+                    raise ResearchError("Expected one visible public search field")
+                form = await field.evaluate("""e => ({
+                    name:e.name, method:e.form?.method, action:e.form?.getAttribute('action') || ''
+                })""")
+                await self.navigate(search_url(self.url,form,target))
+                target = "body"
             elif action == "click":
                 element = self.page.locator(target)
                 if not await element.is_visible():

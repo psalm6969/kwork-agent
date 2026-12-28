@@ -7,6 +7,7 @@ import pytest
 from agency import toolbox
 from agency.codex import Codex
 from agency.research import ResearchError
+from agency.research_browser import search_url
 from agency.source_archive import SourceArchive
 from agency.store import Store
 from agency.toolbox import Toolbox
@@ -64,3 +65,14 @@ def test_routing_ready_keeps_but_does_not_extend_quota():
     assert model._quota_cache[1]["quota"]["primary"]["used_percent"] == 22
     model.notification({"method":"account/updated","params":{"authMode":"apikey"}})
     assert model._quota_cache is None
+
+
+def test_browser_public_search_is_same_origin_get_only():
+    page = "https://example.org/catalog/"
+    form = {"action":"search","name":"q","method":"get"}
+    assert search_url(page,form,"one & two") == page+"search?q=one+%26+two"
+    for change in ({"method":"post"},{"action":"//other.example/"},{"action":"file:///tmp/"},{"name":""}):
+        with pytest.raises(ResearchError):
+            search_url(page,{**form,**change},"public")
+    with pytest.raises(ResearchError):
+        search_url(page,form,"private@example.org")

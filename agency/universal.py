@@ -214,7 +214,13 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                         "Return finish=true and reproducible offline tests (argv and stdin) when ready."}, ACTION),guard)
                     session.has_work_context = True
                     if box.proc:
-                        action["edits"] = changes(current,await box.snapshot())
+                        try:
+                            action["edits"] = changes(current,await box.snapshot())
+                        except GuestError:
+                            if not public or action["commands"]:
+                                raise
+                            # A blocked research report must not promote an unchecked workspace.
+                            raise CodexError("Research incomplete: no validated deliverable; workspace review required") from None
                     action.setdefault("edits",[])
                     if not action["edits"] and not current:
                         action["finish"] = False
