@@ -8,7 +8,7 @@ from time import perf_counter
 from pathlib import Path
 from weakref import WeakValueDictionary
 
-from .codex import CodexError, CodexLimitError, route
+from .codex import Codex, CodexError, CodexLimitError, route
 from .dag import RolePaused, RuntimeJournal, TaskDAG, Node
 from .assessment import capabilities, resources, economics, PRIVATE
 from .platform import OrderPlatform, PlatformError, access_restricted, Project, Proposal, drain_thread
@@ -483,7 +483,7 @@ class Agency:
         # Reuse only matching card + original analyst version in the offline marketplace.
         for key, (source, previous, current) in details.items():
             prior = []
-            if self.store.simulation and getattr(self, "reuse_assessments", False):
+            if self.store.simulation and getattr(self, "reuse_assessments", False) and not isinstance(self.codex,Codex):
                 legacy = fingerprint(source, getattr(self.codex, "legacy_analysis_version", self.codex.analysis_version)())
                 prior = self.store.query("""SELECT result FROM project_analysis
                     WHERE platform=? AND project_id=? AND fingerprint=?""", (source.platform, source.id, legacy))
@@ -492,7 +492,8 @@ class Agency:
                 if row["project_id"] != key:
                     raise CodexError("ID сохранённой оценки не совпадает с проектом")
                 draft = row.get("draft")
-                if not isinstance(draft, dict) or PRIVATE.search(str(draft.get("body", ""))):
+                if (row.get("decision") in {"REVIEW","REJECT"} or not isinstance(draft, dict)
+                        or PRIVATE.search(str(draft.get("body", "")))):
                     missing[key] = details[key]
                 else:
                     rows.append(row)
@@ -510,7 +511,6 @@ class Agency:
             rows.extend(await self._assess(missing))
         for row in rows:
             source, previous, current = details[row["project_id"]]
-            row["economics"] = economics(self, source, row.get("draft"), row.get("estimate"))
             self._save_analysis(source, {previous, current}, row)
 
     async def _assess(self, details):
@@ -554,7 +554,10 @@ class Agency:
         cache_key = getattr(self.codex, "analysis_version", None)
         version = cache_key() if callable(cache_key) else type(self.codex).__name__
         if callable(cache_key):
-            profile = json.dumps(capabilities(self), ensure_ascii=False, sort_keys=True)
+            settings = self.store.settings()
+            profile = json.dumps([capabilities(self),settings.get("min_net_kopecks"),
+                                  settings.get("confirmed_fee_pct"),settings["min_budget"]],
+                                 ensure_ascii=False, sort_keys=True)
             version += ":proposal-first-v3:" + hashlib.sha256(profile.encode()).hexdigest()[:12]
         return f"{version}:limited-pm-v1" if self.live else version
 
@@ -572,6 +575,9 @@ class Agency:
         score = row.get("score")
         if type(score) is not int or not 0 <= score <= 100:
             raise CodexError("Недопустимая оценка выполнимости")
+        from .assessment import decision
+        row.update(decision(self,project,row))
+        row["resources"] = resources(self)
         reason = str(row.get("reason", ""))[:600]
         result = json.dumps(row, ensure_ascii=False)
         with self.store.connection(immediate=True) as db:
@@ -580,9 +586,13 @@ class Agency:
                             for key in fingerprints))
             db.execute("UPDATE projects SET status='analyzed',reason=? WHERE platform=? AND id=? AND status<>'offered'",
                        (reason, project.platform, project.id))
+            if row["decision"] != "APPROVE":
+                db.execute("""UPDATE offers SET status='needs_review',detail=?,changed_at=?
+                    WHERE platform=? AND project_id=? AND status IN ('draft','approved') AND attempted_at IS NULL""",
+                    (row["decision_reason"],now(),project.platform,project.id))
         draft = row.get("draft")
-        if (row.get("estimate") or {}).get("outlook") == "unviable":
-            self.store.event("Экономика заказа", f"{project.platform}/{project.id}: невыгодно по оценке Analyst")
+        if row["decision"] != "APPROVE":
+            self.store.event("Оценка проекта", f"{project.platform}/{project.id} {row['decision']} — {row['decision_reason']}")
             return
         settings = self.store.settings()
         if not isinstance(draft, dict):

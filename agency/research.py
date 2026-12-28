@@ -192,6 +192,7 @@ class PublicResearch:
     def __init__(self, hosts):
         self.hosts = frozenset(hosts)
         self.robots = {}
+        self.http_attempts = 0
 
     def _validate(self, url):
         parsed = urlsplit(url)
@@ -222,6 +223,7 @@ class PublicResearch:
         time.sleep(max(0,start-time.monotonic()))
         if getattr(self,"stopped",lambda:False)():
             raise ResearchError("Research paused")
+        self.http_attempts += 1
         if os.name == "nt":
             return self._external(url)
         return self._download(parsed)

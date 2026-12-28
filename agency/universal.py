@@ -99,6 +99,24 @@ async def guarded(awaitable, guard):
             await asyncio.gather(task, return_exceptions=True)
 
 
+async def consult(worker, brief):
+    """Optional feasibility advice on a cleared public brief, with no tools or workspace."""
+    from .privacy import has_credentials
+    if not (worker.store.simulation and worker.universal and worker.public_research
+            and worker.model.journal.store is worker.store and not has_credentials(brief)):
+        raise CodexError("Consultation requires a public Sandbox brief")
+    schema = object_schema({"blockers":STRINGS,"unknowns":STRINGS,"checks":STRINGS})
+    context = {"brief":brief[:3500],"facilities":worker.project_runtime.tools,
+               "task":"Assess feasibility only. List confirmed blockers, unknowns and cheap checks. "
+                      "Do not execute, delegate, research, quote a price or approve a bid."}
+    async def review(_):
+        session = Session(worker.model,route("analysis"),worker.model.guard,"Read-only feasibility")
+        async with session.open():
+            return await guarded(session.ask(context,schema),worker.model.guard)
+    key = "consult/"+fingerprint_of(context)
+    return (await worker.dag.execute(key,[Node("advice","Developer",review,context=context)]))["advice"]
+
+
 async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=None):
     """Only trusted callers may mark an order as public for network tools."""
     model, runtime, dag = worker.model, worker.project_runtime, worker.dag

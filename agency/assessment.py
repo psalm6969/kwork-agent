@@ -162,7 +162,10 @@ def resources(agency):
     windows = quota[1].get("quota", {}) if quota else {}
     with agency.store.connection() as db:
         slots = max(0, agency.store.active_limit(cfg) - agency.store.active_count(db))
+    history = agency.store.query("""SELECT count(*) AS completed, sum(input_tokens) AS input_tokens,
+        sum(output_tokens) AS output_tokens, sum(seconds) AS seconds FROM usage WHERE outcome='ok'""")[0]
     return {"free_slots": slots, "max_parallel_ai": min(3,cfg["max_ai_concurrency"]),
+            "observed_model_usage": history,
             "quota_policy":"Только официальные окна подписки, без суточного лимита вызовов.",
             "reserve_pct": 0, "headroom_pct": {
                 k: max(0, 100 - v["used_percent"]) for k,v in windows.items()
@@ -179,7 +182,10 @@ def economics(agency, project, draft=None, estimate=None):
         price = None
     if type(days) is not int or days <= 0:
         days = None
-    fee = 10 if agency.store.simulation and project.platform == "sandbox" else None
+    settings = agency.store.settings()
+    fee = 10 if agency.store.simulation and project.platform == "sandbox" else settings.get("confirmed_fee_pct")
+    if type(fee) is not int or not 0<=fee<=100:
+        fee = None
     net = price * (100-fee) if price and fee is not None else None
     estimate = estimate or {}
     def bounds(prefix):
@@ -196,17 +202,71 @@ def economics(agency, project, draft=None, estimate=None):
         risks.append("capacity")
     if any(v == 0 for v in limits.get("headroom_pct", {}).values()):
         risks.append("official_quota")
-    return {"hours": hours, "calls": calls, "risks": risks,
+    units = agency.store.query("SELECT units FROM scout_connects WHERE platform=? AND project_id=?",
+                               (project.platform,project.id))
+    return {"hours": hours, "machine_hours": hours, "founder_minutes": bounds("founder_minutes"),
+            "calls": calls, "model_calls": calls, "http_requests": bounds("http_requests"),
+            "python_operations": bounds("python_operations"), "risks": risks,
+            "connect_units": 1 if project.platform=="sandbox" else units[0]["units"] if units else None,
+            "connect_cost_kopecks": 0 if project.platform=="sandbox" else None,
+            "extra_cost_kopecks": None, "min_net_kopecks": settings.get("min_net_kopecks"),
+            "deadline_hours": days*24 if days else None,
             "net_hourly_kopecks": [net // h for h in reversed(hours)] if hours and net else None,
             "budget_rub": project.budget_max, "price_or_ceiling_rub": price,
             "fee_pct": fee, "net_before_labor_kopecks": net, "days": days,
             "net_per_day_kopecks": net // days if net and days else None}
 
 
+def decision(agency, project, row):
+    from .engine import eligible
+    settings = agency.store.settings()
+    ok, reason = eligible(project,settings)
+    estimate = row.get("estimate") or {}
+    financial = economics(agency,project,row.get("draft"),estimate)
+    technical = row.get("technical") or {}
+    safety = row.get("safety") or {}
+    outlook = estimate.get("outlook")
+    result = {"technical":dict(score=row["score"],**technical),
+              "commercial":dict(outlook=outlook,reason=estimate.get("commercial_reason")),
+              "safety":safety,"economics":financial}
+    def finish(status, why):
+        return {**result,"decision":status,"decision_reason":why}
+    if not ok and project.budget_max is None:
+        return finish("REVIEW",reason)
+    if not ok:
+        return finish("REJECT",reason)
+    text = project.title+" "+project.description
+    if re.search(r"\b(?:обязател\w*|только|must use)\s+(?:стек\s+)?(?:vba|xlsm|dax|selenium|django|flask)\b",text,re.I) and unsupported_stack(text):
+        return finish("REJECT","Обязательная технология не поддерживается")
+    if unsupported_stack(text):
+        return finish("REVIEW","Требуется уточнить обязательность стека и доступность инструмента")
+    if financial["net_before_labor_kopecks"] is not None and (
+            financial["net_before_labor_kopecks"] < (settings.get("min_net_kopecks") or 0)):
+        return finish("REJECT","Сумма после подтверждённой комиссии ниже установленного минимума")
+    if safety.get("status") in ("uncertain","unsafe"):
+        return finish("REVIEW","Требуется проверка допустимости")
+    if technical.get("status") in ("uncertain","unsupported") or financial["risks"]:
+        return finish("REVIEW","Выполнимость или доступные ресурсы требуют проверки")
+    if project.platform=="kwork" and financial["fee_pct"] is None:
+        return finish("REVIEW","Не подтверждена комиссия")
+    if outlook in ("uncertain","unviable") or not row.get("draft"):
+        return finish("REVIEW","Нужна проверка условий или экономики")
+    if financial["days"] is None or financial["price_or_ceiling_rub"] is None:
+        return finish("REVIEW","Не указаны цена или срок")
+    if not settings["min_budget"] <= financial["price_or_ceiling_rub"] <= project.budget_max:
+        return finish("REVIEW","Цена предложения вне согласованных границ")
+    return finish("APPROVE","Допустимо предварительное предложение")
+
+
 GUIDANCE = (
     " Отклик не означает принятие заказа. Оцени срок самостоятельно. Отсутствие файла до переговоров "
     "или уточнимые вопросы не исключают предварительного предложения. При необходимости задай вопросы в нём. "
-    "Не бери обязательств до уточнения. Если задача вне компетенции, нет безопасного пути или убыточна, откажись. "
+    "Не бери обязательств до уточнения. Оцени техническую выполнимость независимо от цены. "
+    "score отражает только техническую выполнимость. technical и safety оцени отдельно. "
+    "Экономическая неопределённость требует проверки. Не объявляй убыток по машинным часам. "
+    "hours_low/high — машинные часы, founder_minutes_low/high — активное время владельца. "
+    "http_requests_low/high — загрузки, python_operations_low/high — операции без модели. "
+    "Неизвестные значения заполняй null. Не используй ставку за час без заданного тарифа. "
     " Внутренняя оценка: сопоставь сложность, объём, сроки, цену после комиссии, доступные инструменты, "
     "слоты и доступность подписки с затратами на исполнение, QA и правки. calls_low/high — только "
     "обращения к моделям. HTTP-загрузки, строки, команды и проверки Python не расходуют вызовы модели. "

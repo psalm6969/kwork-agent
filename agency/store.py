@@ -14,6 +14,7 @@ from .scout import content_hash, keep_project, newest, published_at
 
 DEFAULTS = {
     "mode": "dry_run", "paused": False, "halted": False, "min_budget": 500,
+    "min_net_kopecks": None, "confirmed_fee_pct": None,
     "min_score": 85, "daily_offers": 30, "max_active_orders": 5, "scan_minutes": 5,
     "daily_ai": 3, "allow_topics": [], "deny_topics": [], "notify_minutes": 15,
     "scout_depth": 10, "scout_topics": [], "scout_categories": [], "scout_mode": "incremental", "scout_rubrics": "favorites",
@@ -335,6 +336,10 @@ class Store:
         return min(settings["max_active_orders"], 2) if settings["cold_start"] else settings["max_active_orders"]
 
     def update(self, **values):
+        for key, limit in (("min_net_kopecks",10**12),("confirmed_fee_pct",100)):
+            value = values.get(key)
+            if value is not None and (type(value) is not int or not 0<=value<=limit):
+                raise ValueError("Недопустимые финансовые настройки")
         if values.keys() - DEFAULTS.keys():
             raise ValueError("Неизвестная настройка")
         with self.connection(immediate=True) as db:

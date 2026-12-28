@@ -26,7 +26,8 @@ def summarize(db):
                           requested=row["model"],effort=row["effort"],actual=usage.get("actual_model"),
                           actual_effort=usage.get("actual_effort"),session=row["thread_id"],pid=row["pid"],
                           start=row["started_at"],end=row["ended_at"],state=row["state"],
-                          seconds=seconds(row["started_at"],row["ended_at"]),tools=usage.get("tool_calls"),**tokens))
+                          seconds=seconds(row["started_at"],row["ended_at"]),tools=usage.get("tool_calls"),
+                          http_attempts=usage.get("http_attempts"),**tokens))
     def total(key):
         if all(c[key] is not None for c in calls):
             return sum(c[key] for c in calls)
@@ -43,6 +44,7 @@ def summarize(db):
                 timeline=[dict(r) for r in db.execute("SELECT created_at,label FROM events ORDER BY id")],
                 first_attempt_success=None,repeatability=None,
                 observed_tool_calls=sum(c["tools"] or 0 for c in calls),elapsed_event_seconds=seconds(start,end),
+                observed_http_attempts=sum(c["http_attempts"] or 0 for c in calls),
                 workers=[job for plan in plans if isinstance(plan,dict) for job in plan.get("workers",[])],
                 statuses=buyers,accepted_per_listing=accepted/count if count else None,
                 tokens_per_accepted=tokens/accepted if accepted and tokens is not None else None,

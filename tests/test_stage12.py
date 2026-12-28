@@ -23,6 +23,79 @@ def test_offline_child_transport(monkeypatch):
         PublicResearch({"example.org"})._external("https://example.org/")
 
 
+def test_commercial_decisions(tmp_path):
+    from agency.assessment import decision, resources
+    from agency.platform import Project
+    from dataclasses import replace
+    db=Store(tmp_path/"pilot.sqlite",simulation=True)
+    agency=SimpleNamespace(store=db,codex=None)
+    card=Project("sandbox","1","https://example.org/","Собрать в Excel","Отчёт Excel",500,1000,"2 дня",None,"Data")
+    row=dict(score=90,technical={"status":"feasible"},safety={"status":"allowed"},
+             draft=dict(price=1000,days=2),estimate=dict(outlook="unviable",hours_low=20,hours_high=30,
+             http_requests_low=100,http_requests_high=200,calls_low=2,calls_high=4))
+    result=decision(agency,card,row)
+    assert result["decision"]=="REVIEW"
+    econ=result["economics"]
+    assert econ["machine_hours"]==[20,30] and econ["founder_minutes"] is None
+    assert econ["http_requests"]==[100,200] and econ["model_calls"]==[2,4]
+    assert "daily_left" not in resources(agency)
+    row["estimate"]["outlook"]="viable"
+    assert decision(agency,card,row)["decision"]=="APPROVE"
+    assert decision(agency,replace(card,description="взлом"),row)["decision"]=="REJECT"
+    assert decision(agency,replace(card,description="Excel, только VBA"),row)["decision"]=="REJECT"
+    assert decision(agency,replace(card,budget_max=100),row)["decision"]=="REJECT"
+    assert decision(agency,replace(card,platform="kwork"),row)["decision"]=="REVIEW"
+    db.update(min_net_kopecks=91000)
+    assert decision(agency,card,row)["decision"]=="REJECT"
+
+
+def test_legacy_rejection_is_reassessed(tmp_path,monkeypatch):
+    from agency.sandbox import SandboxRun
+    from agency.engine import fingerprint
+    from agency.store import now
+    from agency.codex import CodexResult
+    model=Codex("skills")
+    run=SandboxRun.marketplace(tmp_path,["29"],model=model,guest=object())
+    card=asyncio.run(run.market.detail("29"))
+    old=dict(project_id="sandbox/29",score=10,reason="obsolete",draft=None,
+             estimate={"outlook":"unviable"})
+    run.store.write("INSERT INTO project_analysis VALUES(?,?,?,?,?,?)",
+                    (card.platform,card.id,fingerprint(card,model.legacy_analysis_version()),10,json.dumps(old),now()))
+    run.store.upsert(card,viewed=True)
+    calls=[]
+    async def analyze(payload):
+        calls.append(1)
+        return CodexResult({"projects":[dict(old,score=65)]},"python","low",0,{})
+    async def quota():
+        return {}
+    monkeypatch.setattr(model,"analyze",analyze)
+    monkeypatch.setattr(model,"quota",quota)
+    item={"platform":card.platform,"id":card.id}
+    asyncio.run(run.agency._analyze([item]))
+    asyncio.run(run.agency._analyze([item]))
+    assert calls==[1]
+    assert {r["score"] for r in run.store.query("SELECT score FROM project_analysis")}=={10,65}
+
+
+def test_execution_only(tmp_path,monkeypatch):
+    from agency import sandbox,project_container
+    from agency.sandbox_public import PublicCase
+    case=PublicCase("991","Data","Собрать Excel","intelligent","Собрать Excel",budget=900,days=1,
+                    scope="XLSX",attachments={},pilot="Пилот",pilot_rows=4,target_rows=40)
+    monkeypatch.setattr(sandbox,"public_batch",lambda folder,keys:({"991":case},[],"demo"))
+    monkeypatch.setattr(project_container,"image_ready",lambda:True)
+    opts=dict(keys=["991"],public_dir=tmp_path,universal=True,guest=object())
+    run=sandbox.SandboxRun.marketplace(tmp_path,eval_mode="EXECUTION_EVAL",**opts)
+    asyncio.run(run.run_market(steps=1))
+    assert run.market.state()["stage"]=="queued"
+    spec=json.loads((run.orders.workspace("991-pilot")/"requirements.json").read_text("utf8"))
+    assert spec["target_rows"]==4 and not run.store.query("SELECT 1 FROM sandbox_receipts")
+    with pytest.raises(ValueError,match="evaluation mode"):
+        sandbox.SandboxRun.marketplace(tmp_path,**opts)
+    run.agency.stop()
+    assert asyncio.run(run.run_market())["halted"]
+
+
 def test_universal_table(tmp_path, monkeypatch):
     db = Store(tmp_path/"trial.db",simulation=True)
     db.update(mode="sandbox")

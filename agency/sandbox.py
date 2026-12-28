@@ -583,7 +583,8 @@ class SandboxRun:
             self.store.recover()
 
     @classmethod
-    def marketplace(cls, root, keys=None, *, model=None, guest=None, public_dir=None, buyer_review=None, universal=False):
+    def marketplace(cls, root, keys=None, *, model=None, guest=None, public_dir=None, buyer_review=None,
+                    universal=False, eval_mode="COMMERCIAL_EVAL"):
         """One wallet, store, worker budget and lease. Each buyer owns its dialogue and revisions."""
         from .project_container import image_ready
         catalogue, topics, batch_hash = public_batch(public_dir, keys) if public_dir else (OFFERS, [], None)
@@ -593,6 +594,14 @@ class SandboxRun:
         store.write("CREATE TABLE IF NOT EXISTS sandbox_batch(id INTEGER PRIMARY KEY CHECK(id=1), cases TEXT NOT NULL)")
         batch = store.query("SELECT cases FROM sandbox_batch")
         saved = json.loads(batch[0]["cases"]) if batch else []
+        execution = eval_mode=="EXECUTION_EVAL"
+        if eval_mode not in {"COMMERCIAL_EVAL","EXECUTION_EVAL"}:
+            raise ValueError("Unknown evaluation mode")
+        if execution and (not universal or not public_dir or not keys or len(keys)!=1 or
+                          keys[0] not in catalogue or not catalogue[keys[0]].pilot_rows):
+            raise ValueError("Execution evaluation requires one explicitly selected public pilot")
+        if batch and execution != bool(store.query("SELECT 1 FROM events WHERE label='EXECUTION_EVAL'")):
+            raise ValueError("Cannot change evaluation mode")
         if universal and not public_dir:
             raise ValueError("Universal marketplace requires cleared public materials")
         if batch and universal != bool(store.query("SELECT 1 FROM events WHERE label='universal_market'")):
@@ -612,6 +621,8 @@ class SandboxRun:
                 db.execute("INSERT INTO sandbox_batch VALUES(1,?)", (json.dumps(keys),))
                 if universal:
                     db.execute("INSERT INTO events(label,info,created_at) VALUES('universal_market','app-server',?)",(now(),))
+                if execution:
+                    db.execute("INSERT INTO events(label,info,created_at) VALUES('EXECUTION_EVAL',?,?)",(keys[0],now()))
                 if public_dir:
                     db.execute("INSERT INTO events(label,info,created_at) VALUES('public_batch',?,?)", (batch_hash, now()))
                     db.execute("UPDATE settings SET value=? WHERE key='scout_topics'", (json.dumps(topics),))
@@ -620,6 +631,7 @@ class SandboxRun:
         for key in keys:
             run = cls(root, catalogue[key], ai=True, model=model, guest=guest, _shared=store, universal=universal)
             run.market.buyer_review = buyer_review
+            run.execution_eval = execution
             model = run.agency.codex
             guest = run.agency.intelligent.guest or guest
             runs[key] = run
@@ -718,7 +730,7 @@ class SandboxRun:
             delay = (datetime.fromisoformat(cfg["ai_paused_until"]) - datetime.now(timezone.utc)).total_seconds()
             await asyncio.sleep(min(5, max(0.001, delay)))
 
-    async def run_market(self, *, steps=60, on_progress=None, wait_quota=True, pilot_only=False):
+    async def run_market(self, *, steps=60, on_progress=None, wait_quota=True, pilot_only=False, assess_only=False):
         db, agency = self.store, self.agency
         def states():
             return {r["case_id"]: r["stage"] for r in db.query("SELECT case_id,stage FROM sandbox_session")}
@@ -730,6 +742,22 @@ class SandboxRun:
         waiting = False
         while steps > 0:
             before = states()
+            if getattr(self,"execution_eval",False):
+                if blocked() or self.store.settings()["mode"]!="sandbox" or quota_paused():
+                    break
+                stage = before[self.case.id]
+                if stage == "published":
+                    await self.prepare_execution()
+                elif stage in {"queued","waiting_quota"}:
+                    if self.market.state()["revision"]!=0 or not self.public_event("execution-authorized"):
+                        raise OrderError("Execution evaluation requires the authorized pilot")
+                    await self.step()
+                else:
+                    break
+                steps -= 1
+                if before == states():
+                    break
+                continue
             if pilot_only and any(run.public_event("submitted-0") for run in self.buyers.values()):
                 break
             if all(v in TERMINAL for v in before.values()):
@@ -760,6 +788,8 @@ class SandboxRun:
                     break
                 continue
             else:
+                if assess_only:
+                    break
                 await agency.reconcile()
                 for key, run in self.buyers.items():
                     if before[key] == "analyzing" and await run.market.reconcile(key):
@@ -789,6 +819,11 @@ class SandboxRun:
                     db.write("""UPDATE sandbox_session SET stage='waiting_connects'
                                 WHERE stage='analyzing' AND case_id IN (SELECT project_id FROM offers WHERE status='draft')""")
                 if not blocked() and not quota_paused():
+                    db.write("""UPDATE sandbox_session SET stage='needs_review' WHERE stage='analyzing'
+                                 AND (SELECT json_extract(a.result,'$.decision') FROM project_analysis a
+                                      WHERE a.platform='sandbox' AND a.project_id=sandbox_session.case_id
+                                      ORDER BY a.created_at DESC LIMIT 1)='REVIEW'
+                                 AND NOT EXISTS(SELECT 1 FROM sandbox_receipts r WHERE r.project_id=sandbox_session.case_id)""")
                     db.write("""UPDATE sandbox_session SET stage='analysis_blocked' WHERE stage='analyzing'
                                 AND NOT EXISTS(SELECT 1 FROM offers o WHERE o.platform='sandbox'
                                 AND o.project_id=sandbox_session.case_id AND o.status IN ('sending','unknown','draft','sent'))""")
@@ -1025,10 +1060,43 @@ class SandboxRun:
             self.market.exchange_message(db,f"confirmed-{revision}",change["body"],"outbound")
         return True
 
+    async def prepare_execution(self):
+        from .engine import eligible
+        from .privacy import has_credentials
+        from .assessment import unsupported_stack
+        case = self.case
+        if not self.store.simulation or not self.market.public or not self.agency.intelligent.universal:
+            raise OrderError("Public Sandbox only")
+        card = await self.market.detail(case.id)
+        ok, reason = eligible(card,self.store.settings())
+        from .engine import _EXCLUDED
+        if (not ok or _EXCLUDED.search(case.scope) or has_credentials(case.scope)
+                or unsupported_stack(case.scope) or not self.public_spec()):
+            self.market.change("needs_review",reason or "Unsupported or unavailable execution environment")
+            return
+        if self.store.control_paused("role","Project Manager") or self.store.control_paused("role","CEO"):
+            return
+        if not self.agency.container_ready or self.agency.stopped():
+            return
+        with self.store.connection(immediate=True) as db:
+            self.market.exchange_message(db,"execution-authorized",case.scope)
+        await self.input(0)
+        oid = self.market.order_key(0)
+        if not self.store.query("SELECT 1 FROM tasks WHERE kind='order' AND json_extract(payload,'$.order_id')=?",(oid,)):
+            if not self.agency.enqueue_order(oid):
+                return
+        self.market.change("queued","Технический пилот по разрешению владельца",revision=0)
+
     def public_schedule(self,revision,spec):
         key=self.case.id
-        agreement=self.store.query("SELECT days FROM sandbox_agreements WHERE case_id=? AND revision=1",(key,))[0]
-        start=datetime.fromisoformat(self.public_event("agreement-1")["created_at"])
+        if getattr(self,"execution_eval",False):
+            if revision!=0:
+                raise OrderError("Only the pilot is authorized")
+            agreement = {"days":self.case.days}
+            start=datetime.fromisoformat(self.public_event("execution-authorized")["created_at"])
+        else:
+            agreement=self.store.query("SELECT days FROM sandbox_agreements WHERE case_id=? AND revision=1",(key,))[0]
+            start=datetime.fromisoformat(self.public_event("agreement-1")["created_at"])
         hours=agreement["days"]*24
         if self.case.total_hours:
             hours=min(hours,self.case.total_hours)
@@ -1147,7 +1215,10 @@ class SandboxRun:
             for filename in (self.case.attachments if self.market.public else spec["attachments"]):
                 target=self.orders.confined(directory/"input"/filename,directory/"input")
                 if not target.exists():
-                    await self.agency.receive_order_attachment(self.market, oid, filename, revision)
+                    if getattr(self,"execution_eval",False):
+                        publish(target,self.case.attachments[filename])
+                    else:
+                        await self.agency.receive_order_attachment(self.market, oid, filename, revision)
                 if self.market.public and digest(target)!=sha256(self.case.attachments[filename]).hexdigest():
                     raise OrderError("Изменились исходные вложения")
             return
@@ -1417,6 +1488,9 @@ def cli():
     batch.add_argument("--catalogue", type=str, help="Имя публичного каталога в work/")
     batch.add_argument("--only", nargs="+", help="Ограничить выдачу Sandbox выбранными ID")
     batch.add_argument("--pilot-only",action="store_true")
+    batch.add_argument("--eval-mode",choices=["COMMERCIAL_EVAL","EXECUTION_EVAL"],default="COMMERCIAL_EVAL")
+    batch.add_argument("--assess-only",action="store_true")
+    batch.add_argument("--consult",action="store_true",help="Однократная консультация при неопределённой выполнимости")
     batch.add_argument("--public", action="store_true", help="Публичные объявления work/<id>/public.json до согласования")
     trial = sub.add_parser("trial", help="Запустить или продолжить незнакомый заказ в Sandbox")
     trial.add_argument("case", choices=TRIALS)
@@ -1486,13 +1560,28 @@ def cli():
             catalogue = args.catalogue or name
             if not re.fullmatch(r"[A-Za-z0-9_-]+", catalogue):
                 parser.error("Invalid public catalogue")
-            run = SandboxRun.marketplace(root, keys=args.only, universal=args.universal,
+            if args.eval_mode=="EXECUTION_EVAL" and (not args.pilot_only or args.assess_only):
+                parser.error("Use --pilot-only for an authorized execution evaluation")
+            run = SandboxRun.marketplace(root, keys=args.only, universal=args.universal, eval_mode=args.eval_mode,
                                          public_dir=ROOT / "work" / catalogue if args.public else None,
                                          buyer_review=buyer_review(root) if args.buyer_review else None)
             if args.pilot_only and (not args.buyer_review or len(run.buyers)!=1 or not run.case.pilot):
                 parser.error("Expected a single pilot with independent review")
-            print(json.dumps(asyncio.run(run.run_market(steps=args.steps,pilot_only=args.pilot_only,
-                                                       wait_quota=not args.pilot_only)), ensure_ascii=False))
+            if args.consult and not (args.assess_only and args.universal and len(run.buyers)==1):
+                parser.error("Consultation requires one public Universal assessment")
+            result = asyncio.run(run.run_market(steps=args.steps,pilot_only=args.pilot_only,
+                                                assess_only=args.assess_only,
+                                                wait_quota=not (args.pilot_only or args.assess_only)))
+            if args.consult and not result["halted"] and not result["waiting_quota"]:
+                rows = run.store.query("SELECT result FROM project_analysis ORDER BY created_at DESC LIMIT 1")
+                if rows and json.loads(rows[0]["result"]).get("technical",{}).get("status")=="uncertain":
+                    from .universal import consult
+                    try:
+                        result["advice"] = asyncio.run(consult(run.agency.intelligent,run.case.brief))
+                    except CodexLimitError as exc:
+                        run.agency.defer_quota(exc)
+                        result["waiting_quota"] = True
+            print(json.dumps(result, ensure_ascii=False))
             return
         case = {**BY_ID, **TRIALS}[args.case]
         sandbox = SandboxRun(root, case, ai=True if case.id in TRIALS else args.ai,
@@ -1538,7 +1627,8 @@ def trial_report(root):
         db.row_factory = sqlite3.Row
         if db.execute("SELECT 1 FROM events WHERE label='universal_market'").fetchone():
             from .trial_metrics import summarize
-            return {**state, "runtime":"universal", **summarize(db)}
+            mode = "EXECUTION_EVAL" if db.execute("SELECT 1 FROM events WHERE label='EXECUTION_EVAL'").fetchone() else "COMMERCIAL_EVAL"
+            return {**state, "runtime":"universal", "eval_mode":mode, **summarize(db)}
         if state["case"] not in TRIALS and "buyers" not in state:
             raise ValueError("Запуск не относится к интеллектуальным заказам")
         roles = [dict(row) for row in db.execute("""SELECT role,attempt,state,model AS planned_model,effort,error,

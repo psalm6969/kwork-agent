@@ -105,7 +105,14 @@ SCHEMA = object_schema({"projects": {"type": "array", "items": object_schema({
 # Keep the old schema for verifying the fingerprint of pre-review sandbox cards.
 BID_SCHEMA = object_schema({"projects": {"type": "array", "items": object_schema({
     **SCHEMA["properties"]["projects"]["items"]["properties"],
+    "technical": object_schema({"status":{"type":"string","enum":["feasible","uncertain","unsupported"]},
+                                "reason":_STRING}),
+    "safety": object_schema({"status":{"type":"string","enum":["allowed","uncertain","unsafe"]},
+                             "reason":_STRING}),
     "estimate": object_schema({
+        "commercial_reason":_STRING,
+        **{name+"_"+bound:{"type":["integer","null"]} for name in
+           ("founder_minutes","http_requests","python_operations") for bound in ("low","high")},
         "complexity": {"type": "string", "enum": ["low", "medium", "high", "unknown"]},
         "hours_low": {"type": ["integer", "null"]}, "hours_high": {"type": ["integer", "null"]},
         "calls_low": {"type": ["integer", "null"]}, "calls_high": {"type": ["integer", "null"]},
@@ -524,7 +531,7 @@ class Codex:
     def analysis_version(self):
         import hashlib
         from .assessment import GUIDANCE
-        return hashlib.sha256(("risk-v2" + self.legacy_analysis_version() + GUIDANCE +
+        return hashlib.sha256(("risk-v3" + self.legacy_analysis_version() + GUIDANCE +
                                json.dumps(BID_SCHEMA, sort_keys=True)).encode()).hexdigest()
 
     def legacy_analysis_version(self):
