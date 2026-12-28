@@ -65,11 +65,16 @@ class SourceArchive:
         return [r["url"] for r in self.store.query("SELECT url FROM public_sources WHERE scope=? AND day=?",
                                                    (self.scope,date.today().isoformat()))]
 
-    def read(self, url):
+    def body(self, url):
         rows = self.store.query("SELECT body,digest FROM public_sources WHERE scope=? AND url=? AND day=?",
                                 (self.scope,url,date.today().isoformat()))
         if rows:
             raw, digest = rows[0]["body"], rows[0]["digest"]
             if sha256(raw).hexdigest() != digest:
                 raise ResearchError("Source snapshot changed")
+            return raw,digest
+
+    def read(self, url):
+        if snapshot := self.body(url):
+            raw, digest = snapshot
             return extract(raw,blocks=True),digest

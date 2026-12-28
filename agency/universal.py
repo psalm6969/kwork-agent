@@ -209,7 +209,8 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                         "task":"MANDATORY: call the terminal tool now to inspect, create, edit and test files directly under /work. "
                         "The terminal is persistent. Only change assigned paths as a worker. "
                         "Use preview to inspect rendered web work and correct defects. "
-                        "When public research is enabled, search and check quotes with page. Try alternative sources on failure. "
+                        "For public research choose native Web Search, browser, page or find. Check exact quotes with page. "
+                        "Use recall and alternative sources when needed. If native search is absent, use search with a batch of queries. "
                         "Return finish=true and reproducible offline tests (argv and stdin) when ready."}, ACTION),guard)
                     session.has_work_context = True
                     if box.proc:

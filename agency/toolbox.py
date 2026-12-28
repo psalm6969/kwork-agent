@@ -10,6 +10,7 @@ from .codex import CodexError, CodexLimitError, object_schema
 from .discovery import bound_quote, discover, extract
 from .project_container import ContainerProject, IMAGE
 from .project_runtime import validate
+from .privacy import has_credentials
 from .research import PublicResearch, ResearchError
 from .wasm import GuestError
 
@@ -41,6 +42,7 @@ class Toolbox:
     def __init__(self, runtime, tree, guard, model, skills, public=False, topic=None, *, archive=None):
         self.runtime, self.tree, self.guard, self.model = runtime, tree, guard, model
         self.skills = skills
+        self.public = public and archive is not None
         self.fixed_query = None if public else topic
         self.proc = None
         self.calls = 0
@@ -52,6 +54,9 @@ class Toolbox:
         self.pages, self.queries = {}, {}
         self.passages = {}
         self.search_count = 0
+        self.stalled = 0
+        self.failed_batches = 0
+        self.browser = None
         self.archive = archive
         if archive:
             for key, hits in archive.searches().items():
@@ -65,17 +70,54 @@ class Toolbox:
             tool("skill","Load one approved guide: "+", ".join(skills),{"name":TEXT})]
         if public or topic:
             self.specs += [
-                tool("search","Live public Web Search. Reformulate on errors. Never include private data.",{"query":TEXT}),
                 tool("find","Read short passages around a keyword in up to 8 search URLs. Use page for more.",{
                     "urls":{"type":"array","items":TEXT},"term":TEXT}),
-                tool("page","Read a discovered URL. Pass exact public quote to record evidence, empty to inspect. "
+                tool("page","Read a public HTTPS URL. Pass exact public quote to record evidence, empty to inspect. "
                      "The first page also lists same-host links for further verification.",
                      {"url":TEXT,"quote":TEXT,"offset":{"type":"integer"}})]
+            if self.public:
+                self.specs += [
+                    tool("search","If native Web Search is unavailable, batch up to 8 distinct public queries "
+                         "in one Codex CLI search. Use recall first. No customer data or secrets.",
+                         {"queries":{"type":"array","items":TEXT,"minItems":1,"maxItems":8}}),
+                    tool("recall","List up to 12 cached public URLs matching a term in the URL or search query. "
+                         "Empty term lists recent sources. Use built-in Web Search for new queries.",{"term":TEXT}),
+                    tool("browser","Inspect public HTML in an isolated browser. open: HTTPS URL, dom: CSS selector "
+                         "or body, click: selector for a link or summary, screenshot: empty string. "
+                         "Only validated documents, no scripts, submissions or external assets. "
+                         "Use page to prove claims.",{"action":TEXT,"target":TEXT})]
+            elif topic:
+                self.specs.append(tool("search","Search only the cleared suggested_topic.",{"query":TEXT}))
+
+    def web_search(self, item):
+        self.guard()
+        action = item.get("action") or {}
+        query = " ".join((item.get("query") or action.get("url") or "").casefold().split())
+        if not query or len(query)>2048 or has_credentials(query):
+            raise CodexError("Invalid public search")
+        self.search_count += 1
+        hits = []
+        for hit in (item.get("results") or [])[:12]:
+            if isinstance(hit, dict) and isinstance(hit.get("url"),str):
+                url = hit["url"]
+                if url.startswith("https://") and len(url)<=2048 and not has_credentials(url):
+                    hits.append({"url":url,"excerpt":str(hit.get("title",""))[:80]})
+        if action.get("url") and action["url"].startswith("https://") and not has_credentials(action["url"]):
+            hits.append({"url":action["url"],"excerpt":""})
+        self.hits.update({row["url"]:row for row in hits})
+        self.queries[query] = json.dumps(hits,ensure_ascii=False)
+        self.archive.remember(query,hits)
+        self.stalled += 1
+        if self.stalled >= 12:
+            raise CodexError("No new checked sources across consecutive searches")
 
     async def __aenter__(self):
         return self
 
     async def __aexit__(self, *args):
+        if self.browser:
+            await self.browser.close()
+            self.browser = None
         if self.proc is None:
             return
         if self.proc.returncode is None:
@@ -181,28 +223,42 @@ class Toolbox:
         if name == "preview":
             checks = [{"criterion":"screen","steps":[{"action":"visible","selector":"body","value":""}]}]
             return await web_qa.inspect(self.runtime,await self.snapshot(),checks,self.guard)
+        if name == "recall":
+            term = args["term"].casefold()
+            urls = dict.fromkeys(u for u in reversed(self.archive.saved_urls()) if term in u.casefold())
+            for query, data in reversed(self.queries.items()):
+                for row in json.loads(data):
+                    if term in query or term in row["url"].casefold():
+                        urls.setdefault(row["url"],None)
+            return json.dumps(list(urls)[:12],ensure_ascii=False)
+        if name == "browser":
+            from .research_browser import Browser
+            if not self.browser:
+                self.browser = Browser(self)
+            return await self.browser.inspect(args["action"],args["target"])
         if name == "search":
-            if self.fixed_query and args["query"] != self.fixed_query:
+            queries = args["queries"] if self.public else [args["query"]]
+            if not isinstance(queries,list) or not 1<=len(queries)<=8 or any(
+                    not isinstance(q,str) or not q.strip() or len(q)>400 or has_credentials(q)
+                    or re.search(r"@|\b(?:\d[ -]?){12,}\b",q) for q in queries):
+                raise GuestError("Use short, non-sensitive public queries")
+            if not self.public and queries != [self.fixed_query]:
                 raise GuestError("Private project: only the cleared suggested_topic is allowed")
-            key = " ".join(args["query"].casefold().split())
+            key = "\n".join(dict.fromkeys(" ".join(q.casefold().split()) for q in queries))
             if key in self.queries:
                 return self.queries[key]
-            from .privacy import has_credentials
-            if has_credentials(args["query"]) or re.search(r"@|\b(?:\d[ -]?){12,}\b",args["query"]):
-                raise GuestError("Use a non-sensitive public query")
-            if self.search_count >= 6:
-                raise GuestError("Search budget exhausted. Report shortfall")
-            self.search_count += 1
-            data = await discover(self.model,args["query"])
+            if self.failed_batches >= 2:
+                raise GuestError("No new verified pages. Inspect saved hits or report the shortfall.")
+            self.failed_batches += 1
+            data = await discover(self.model,key.splitlines())
             new = [r for r in data["sources"] if r["url"] not in self.hits]
             self.hits.update({r["url"]:r for r in data["sources"]})
             self.reader.hosts = frozenset(urlsplit(url).hostname for url in self.hits)
             compact = [{"url":r["url"],"excerpt":r["snippet"][:100]} for r in (new or data["sources"])[:12]]
             result = json.dumps(compact,ensure_ascii=False)
-            if compact:
-                self.queries[key] = result
-                if self.archive:
-                    self.archive.remember(key,compact)
+            self.queries[key] = result
+            if self.archive:
+                self.archive.remember(key,compact)
             return result
         if name == "find":
             async def find(url):
@@ -226,7 +282,12 @@ class Toolbox:
             urls = list(dict.fromkeys(args["urls"][:8]))
             return json.dumps(dict(zip(urls,await asyncio.gather(*(find(u) for u in urls)))),ensure_ascii=False)
         url = args["url"]
-        if url not in self.hits:
+        if self.public:
+            if has_credentials(url):
+                raise GuestError("Credentials in source URL")
+            self.reader.hosts |= {urlsplit(url).hostname}
+            self.reader._validate(url)
+        elif url not in self.hits:
             raise GuestError("Use a search result URL")
         if url not in self.pages:
             saved = self.archive.read(url) if self.archive else None
@@ -249,6 +310,9 @@ class Toolbox:
                     self.hits.update({u:{"url":u} for u in links})
                 saved = (await asyncio.to_thread(self.archive.save,url,raw) if self.archive else
                          (await asyncio.to_thread(extract,raw,blocks=True),digest))
+                self.stalled = 0
+                self.failed_batches = 0
+                self.hits[url] = {"url":url}
             text,digest = saved
             while self.pages and sum(len(p[0]) for p in self.pages.values())+len(text)>12_000_000:
                 del self.pages[next(iter(self.pages))]

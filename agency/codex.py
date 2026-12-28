@@ -285,6 +285,9 @@ class Codex:
     def notification(self, event):
         method = event.get("method")
         if method == "account/updated":
+            params = event.get("params",{})
+            if params.get("reason") == "workspaceRoutingReady" and params.get("authMode") == "chatgpt":
+                return
             self._quota_ready.clear()
             self._login_ok_by = 0
             self._quota_cache = None
@@ -293,6 +296,12 @@ class Codex:
             from .codex_probe import limits
             bucket = event.get("params",{}).get("rateLimits",{})
             snapshot = limits(bucket)
+            if (snapshot["status"]=="available" and self.has_fresh_quota()
+                    and self._quota_cache[1].get("status")=="available"
+                    and snapshot["quota"].keys() == self._quota_cache[1]["quota"].keys()):
+                self._quota_cache = (self._quota_cache[0],snapshot)
+                self._quota_ready.set()
+                return
             # A notification must never extend positive permission without a fresh subscription check.
             self._quota_cache = (time.monotonic(),snapshot) if snapshot["status"]=="exhausted" else None
 
