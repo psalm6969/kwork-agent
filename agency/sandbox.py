@@ -586,7 +586,7 @@ class SandboxRun:
     def marketplace(cls, root, keys=None, *, model=None, guest=None, public_dir=None, buyer_review=None, universal=False):
         """One wallet, store, worker budget and lease. Each buyer owns its dialogue and revisions."""
         from .project_container import image_ready
-        catalogue, topics, batch_hash = public_batch(public_dir) if public_dir else (OFFERS, [], None)
+        catalogue, topics, batch_hash = public_batch(public_dir, keys) if public_dir else (OFFERS, [], None)
         if public_dir and catalogue.keys() & (TRIALS.keys() | BY_ID.keys()):
             raise ValueError("Public and built-in IDs overlap")
         store = Store(Path(root).resolve() / "sandbox.sqlite3", simulation=True)
@@ -1533,11 +1533,14 @@ def accepted_artifact(root):
 
 def trial_report(root):
     state = read_status(root)
-    if state["case"] not in TRIALS and "buyers" not in state:
-        raise ValueError("Запуск не относится к интеллектуальным заказам")
     uri = (root / "sandbox.sqlite3").as_uri() + "?mode=ro"
     with sqlite3.connect(uri, uri=True) as db:
         db.row_factory = sqlite3.Row
+        if db.execute("SELECT 1 FROM events WHERE label='universal_market'").fetchone():
+            from .trial_metrics import summarize
+            return {**state, "runtime":"universal", **summarize(db)}
+        if state["case"] not in TRIALS and "buyers" not in state:
+            raise ValueError("Запуск не относится к интеллектуальным заказам")
         roles = [dict(row) for row in db.execute("""SELECT role,attempt,state,model AS planned_model,effort,error,
             json_extract(input,'$.task') AS task, json_extract(input,'$.inputs.from') AS upstream,
             CASE WHEN role='QA' THEN json_extract(output,'$.defects') END AS defects FROM agent_tasks ORDER BY rowid""")]

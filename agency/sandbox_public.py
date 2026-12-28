@@ -78,7 +78,7 @@ def amendment(value):
     return value
 
 
-def public_batch(directory):
+def public_batch(directory, keys=None):
     directory = Path(directory).absolute()
     def read(relative):
         file = directory / relative
@@ -90,6 +90,8 @@ def public_batch(directory):
     data = json.loads(manifest)
     cases = {}
     for key, meta in data["cases"].items():
+        if keys is not None and key not in keys:
+            continue
         if not re.fullmatch(r"[0-9]+", key):
             raise ValueError("Invalid public project ID")
         raw = read(f"incoming/BUYER_PUBLIC_{key}.zip")
