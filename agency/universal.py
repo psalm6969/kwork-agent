@@ -1,5 +1,6 @@
 """Order-local Developer orchestration. Only the supervisor can submit a DAG."""
 import asyncio
+import json
 import re
 from contextlib import AsyncExitStack
 from graphlib import TopologicalSorter
@@ -180,7 +181,15 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                     if box.tree != current:
                         await box.reset(current)
                     session = await session_factory()
-                    action = await guarded(session.ask({**context,"files":public_tree(current),"plan":plan,
+                    recovered = {}
+                    if public and step == 0 and box.queries:
+                        recovered["saved_searches"] = [
+                            {"query":query,"hits":json.loads(value)[:8]}
+                            for query,value in list(box.queries.items())[-4:] if not query.startswith("links:")]
+                        recovered["resume"] = ("These are earlier tool results for this order. "
+                                               "Reuse relevant URLs with page/find before searching again. "
+                                               "Snippets are unverified and cannot prove a claim.")
+                    action = await guarded(session.ask({**context,**recovered,"files":public_tree(current),"plan":plan,
                         "assignment":job,"previous":history[-2:],
                         "task":"MANDATORY: call the terminal tool now to inspect, create, edit and test files directly under /work. "
                         "The terminal is persistent. Only change assigned paths as a worker. "

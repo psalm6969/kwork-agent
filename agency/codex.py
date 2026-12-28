@@ -279,6 +279,8 @@ class Codex:
                 except (ValueError, UnicodeError):
                     continue
                 if reply.get("id") == request_id:
+                    if "error" in reply:
+                        raise CodexError(f"App Server {method} failed ({reply['error'].get('code')})")
                     return reply.get("result", {})
             raise CodexError("App Server закрыл соединение")
 
@@ -320,11 +322,13 @@ class Codex:
     async def quota(self):
         async with self._quota_lock:
             if self._quota_cache is None or time.monotonic() - self._quota_cache[0] > 30:
-                for _ in range(2):
+                for attempt in range(3):
                     try:
                         result = await self.inspect(read_quota=True)
                     except CodexError:
                         result = {}
+                        if attempt < 2:
+                            await asyncio.sleep(1+attempt)
                     if result.get("quota") or result.get("limit_reached"):
                         break
                 if not result.get("quota"):

@@ -23,6 +23,22 @@ def test_offline_child_transport(monkeypatch):
         PublicResearch({"example.org"})._external("https://example.org/")
 
 
+def test_transient_quota_read(monkeypatch):
+    from agency.codex import CodexError
+    model=Codex("skills")
+    calls=[]
+    async def inspect(**kwargs):
+        calls.append(1)
+        if len(calls)<3:
+            raise CodexError("RPC read failed")
+        return {"quota":{"primary":{"used_percent":42}},"subscription_only":True,"limit_reached":False}
+    async def pause(seconds):
+        assert seconds in (1,2)
+    monkeypatch.setattr(model,"inspect",inspect)
+    monkeypatch.setattr(asyncio,"sleep",pause)
+    assert asyncio.run(model.quota())["subscription_only"] and len(calls)==3
+
+
 def test_commercial_decisions(tmp_path):
     from agency.assessment import decision, resources
     from agency.platform import Project
