@@ -281,6 +281,14 @@ async def inspect(runtime, tree, checks, guard, policy=None):
 
 async def review(worker, runtime, tree, checks, guard, quota_guard, brief, directory, digest):
     policy = persistence(brief)
+    if policy:
+        actions = [[s["action"] for s in c["steps"]] for c in checks]
+        if re.search(r"(?i)(повторном открытии|reopen|reload)",brief) and not any(
+                "text" in a and "fill" not in a for a in actions):
+            raise GuestError("QA missing read after reopening")
+        if re.search(r"(?i)(не записывать|не сохранять|invalid input)",brief) and sum(
+                "fill" in a and "text" in a for a in actions)<2:
+            raise GuestError("QA missing rejected input case")
     images = await inspect(runtime, tree, checks, guard, policy)
     hashes = {}
     for width, data in zip((360,768,1440),images,strict=True):

@@ -7,11 +7,12 @@ from graphlib import TopologicalSorter
 import json
 from uuid import uuid4
 
-from .codex import CodexLimitError
+from .codex import CodexError, CodexLimitError
 from .store import now
 from .privacy import evidence, mask
 
 
+ORDER_SCOPE = ContextVar("order_budget",default=None)
 TASK_SCOPE = ContextVar("agent_task_scope", default=None)
 
 
@@ -38,6 +39,10 @@ CREATE TABLE IF NOT EXISTS dag_runs (
  id TEXT PRIMARY KEY, workflow TEXT NOT NULL, node TEXT NOT NULL, role TEXT NOT NULL, started_at TEXT NOT NULL,
  ended_at TEXT, state TEXT NOT NULL, inputs TEXT NOT NULL, result TEXT, error TEXT
 );
+CREATE TABLE IF NOT EXISTS order_spend(
+ run_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, revision TEXT NOT NULL, role TEXT NOT NULL, admitted TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS order_spend_revision ON order_spend(order_id,revision);
 CREATE TABLE IF NOT EXISTS codex_runs (
  id TEXT PRIMARY KEY, task_run TEXT, model TEXT NOT NULL, effort TEXT NOT NULL, prompt TEXT NOT NULL, schema TEXT NOT NULL,
  pid INTEGER, thread_id TEXT, started_at TEXT, ended_at TEXT, exit_code INTEGER, usage TEXT, result TEXT,
@@ -57,9 +62,41 @@ class RuntimeJournal:
             db.executescript(SCHEMA)
             db.executemany("INSERT OR REPLACE INTO agent_registry VALUES (?,?,?)", ((role, *info) for role, info in ROLES.items()))
 
+    def _reserve(self, db, key, order_id, revision, budget):
+        row = db.execute("SELECT role FROM dag_runs WHERE id=?", (TASK_SCOPE.get(),)).fetchone()
+        role = row[0] if row else "unassigned"
+        if budget:
+            if (not isinstance(budget,dict) or set(budget)-{"calls","tokens","seconds"} or
+                    any(type(n) is not int or n<=0 for n in budget.values())):
+                raise CodexError("Invalid order budget")
+            previous = db.execute("""SELECT s.admitted,c.state,c.usage FROM order_spend s
+                JOIN codex_runs c ON c.id=s.run_id WHERE s.order_id=? AND s.revision=?
+                ORDER BY admitted""",(order_id,revision)).fetchall()
+            if "calls" in budget and len(previous)+(role!="QA")>=budget["calls"]:
+                raise CodexError("Order call budget or QA reserve reached")
+            if "seconds" in budget and previous and (datetime.fromisoformat(now())-
+                    datetime.fromisoformat(previous[0][0])).total_seconds()>=budget["seconds"]:
+                raise CodexError("Order time budget reached")
+            if "tokens" in budget:
+                spent=0
+                for _,state,raw in previous:
+                    usage=json.loads(raw or "{}")
+                    count=usage.get("totalTokens")
+                    if count is None and "input_tokens" in usage and "output_tokens" in usage:
+                        count=usage["input_tokens"]+usage["output_tokens"]
+                    if state!="done" or usage.get("incomplete") or type(count) is not int or count<0:
+                        raise CodexError("Cannot share an unconfirmed token balance")
+                    spent+=count
+                if spent>=budget["tokens"]:
+                    raise CodexError("Order token budget reached")
+        db.execute("INSERT INTO order_spend VALUES(?,?,?,?,?)",(key,order_id,revision,role,now()))
+
     def codex_context(self, model, effort, prompt, schema, daily=None):
         key = uuid4().hex
         with self.store.connection(immediate=True) as db:
+            scope = ORDER_SCOPE.get()
+            if scope:
+                self._reserve(db,key,*scope)
             if not self.store.simulation:
                 retention = self.store._settings(db)["journal_retention_days"]
                 boundary = (datetime.fromisoformat(now()) - timedelta(days=max(1, retention))).isoformat(timespec="microseconds")

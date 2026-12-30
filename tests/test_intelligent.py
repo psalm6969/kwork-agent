@@ -168,7 +168,7 @@ def test_full_quota_option_respects_official_limits(tmp_path):
             return True
 
         async def quota(self):
-            return {"quota": {"primary": {"used_percent": self.used, "resets_at": None}}, "limit_reached": self.blocked}
+            return {"subscription_only": True, "quota": {"primary": {"used_percent": self.used, "resets_at": None}}, "limit_reached": self.blocked}
 
         async def _invoke(self, args, **kwargs):
             result = Path(args[args.index("--output-last-message") + 1])

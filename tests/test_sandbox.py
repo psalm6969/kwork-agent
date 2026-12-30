@@ -73,6 +73,11 @@ def test_cold_start_rechecks_old_drafts(tmp_path):
     agency = Agency(store, [])
     fingerprints = {fingerprint(project)}
     agency._save_analysis(project, fingerprints, {"score": 94, "reason": "Тест"})
+    assert store.query("SELECT status FROM offers")[0]["status"] == "needs_review"
+    with pytest.raises(PermissionError):
+        store.before_click("sandbox", "07", lambda: False)
+    draft = dict(title="Итоги продаж", body="Подготовлю SQL-запрос и проверю контрольные суммы.", price=500, days=2)
+    agency._save_analysis(project, fingerprints, {"score": 94, "reason": "Тест", "draft": draft})
     store.before_click("sandbox", "07", lambda: False)
     with pytest.raises(PermissionError):
         store.before_click("sandbox", "07", lambda: False)

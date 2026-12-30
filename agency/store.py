@@ -15,9 +15,9 @@ from .scout import content_hash, keep_project, newest, published_at
 DEFAULTS = {
     "mode": "dry_run", "paused": False, "halted": False, "min_budget": 500,
     "min_net_kopecks": None, "confirmed_fee_pct": None,
-    "min_score": 85, "daily_offers": 30, "max_active_orders": 5, "scan_minutes": 5,
+    "min_score": 85, "daily_offers": 30, "max_active_orders": 5, "scan_minutes": 15,
     "daily_ai": 3, "allow_topics": [], "deny_topics": [], "notify_minutes": 15,
-    "scout_depth": 10, "scout_topics": [], "scout_categories": [], "scout_mode": "incremental", "scout_rubrics": "favorites",
+    "scout_depth": 10, "scout_topics": [], "scout_categories": [], "scout_mode": "incremental", "scout_rubrics": "all",
     "mvp_verified": False, "auto_since": "", "ai_paused_until": "",
     "cold_start": False,
     "max_ai_concurrency": 3,
@@ -213,6 +213,10 @@ class Store:
             self.check(db, "quick_check")
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(TABLES)
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(projects)")}
+            for column in ("proposal_count", "connect_cost"):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE projects ADD COLUMN {column} INTEGER CHECK({column}>=0)")
             db.executemany("INSERT OR IGNORE INTO settings VALUES (?,?)",
                            ((key, json.dumps(value)) for key, value in DEFAULTS.items()))
         if not simulation:
@@ -384,14 +388,16 @@ class Store:
     def _upsert_project(db, project, *, stamp, replace_description=False):
         fields = asdict(project)
         db.execute("""INSERT INTO projects
-                (platform,id,url,title,description,budget_min,budget_max,listing_time,first_seen,last_seen)
-                VALUES (:platform,:id,:url,:title,:description,:budget_min,:budget_max,:listing_time,:stamp,:stamp)
+                (platform,id,url,title,description,budget_min,budget_max,listing_time,first_seen,last_seen,proposal_count,connect_cost)
+                VALUES (:platform,:id,:url,:title,:description,:budget_min,:budget_max,:listing_time,:stamp,:stamp,:proposal_count,:connect_cost)
                 ON CONFLICT(platform,id) DO UPDATE SET url=excluded.url,title=excluded.title,
                 description=CASE WHEN :replace_description OR length(excluded.description)>=length(projects.description)
                     THEN excluded.description ELSE projects.description END,
                 budget_min=coalesce(excluded.budget_min,projects.budget_min),
                 budget_max=coalesce(excluded.budget_max,projects.budget_max),
-                listing_time=coalesce(excluded.listing_time,projects.listing_time),last_seen=excluded.last_seen""",
+                listing_time=coalesce(excluded.listing_time,projects.listing_time),last_seen=excluded.last_seen,
+                proposal_count=coalesce(excluded.proposal_count,projects.proposal_count),
+                connect_cost=coalesce(excluded.connect_cost,projects.connect_cost)""",
                    dict(fields, stamp=stamp, replace_description=replace_description))
 
     def _scout_backfill(self):
@@ -470,6 +476,12 @@ class Store:
             if not accepted or changed or old["filter_pass"] != int(accepted) or old["status"] == "new":
                 db.execute("UPDATE projects SET status=?,reason=? WHERE platform=? AND id=?",
                            ("candidate" if accepted else "rejected", reason, *key))
+        if project.platform == "kwork" and accepted and (old is None or old["filter_pass"] != 1):
+            payload = {"id": project.id, "title": project.title, "url": project.url,
+                       "budget": project.budget_max, "remaining": project.listing_time,
+                       "proposals": project.proposal_count, "connect_cost": project.connect_cost}
+            db.execute("INSERT INTO events(label,info,created_at) VALUES(?,?,?)",
+                       ("Найден кандидат Kwork", json.dumps(payload, ensure_ascii=False), stamp))
         return old is None, changed and old is not None, accepted, reason
 
     def open_scout_walk(self, platform, mode, scope, filter_key):
@@ -711,12 +723,15 @@ class Store:
             elif sandbox:
                 db.execute("INSERT INTO scout_connects VALUES(?,?,1,'sandbox')", (platform, project_id))
 
-    def finish_offer(self, platform, project, state, detail, *, only_started=False):
+    def finish_offer(self, platform, project, state, detail, *, only_started=False, observed_connects=None):
         with self.connection(immediate=True) as db:
-            db.execute("""UPDATE offers SET status=?,detail=?,changed_at=?
+            changed = db.execute("""UPDATE offers SET status=?,detail=?,changed_at=?
                 WHERE platform=? AND project_id=? AND status IN ('draft','approved','sending','unknown')
                 AND (?=0 OR status IN ('sending','unknown'))""",
-                (state, detail[:300], now(), platform, project, int(only_started)))
+                (state, detail[:300], now(), platform, project, int(only_started))).rowcount
+            if observed_connects is not None:
+                db.execute("INSERT OR IGNORE INTO offer_connect_observations VALUES(?,?,?,?,?)",
+                           (platform, project, *observed_connects, now()))
             if state == "sent":
                 if platform == "kwork" and not self.simulation:
                     booked = db.execute("""UPDATE kwork_wallet_uses SET state='spent',updated_at=?
@@ -726,6 +741,22 @@ class Store:
                         db.execute("""UPDATE scout_connects SET source='owner_wallet_spent' WHERE platform=? AND project_id=?""",
                                    (platform, project))
                 db.execute("UPDATE projects SET status='offered' WHERE platform=? AND id=?", (platform, project))
+                if changed and platform == "kwork":
+                    row = db.execute("""SELECT o.title,o.body,o.price,o.days,o.attempted_at,p.url,p.title AS project_title,
+                        c.units AS booked FROM offers o JOIN projects p ON p.platform=o.platform AND p.id=o.project_id
+                        LEFT JOIN scout_connects c ON c.platform=o.platform AND c.project_id=o.project_id
+                        WHERE o.platform=? AND o.project_id=?""", (platform, project)).fetchone()
+                    if row and row["attempted_at"] is not None:
+                        payload = dict(row)
+                        payload["id"] = project
+                        wallet = self._wallet_state(db)
+                        payload["wallet_remaining"] = wallet["remaining"] if wallet else None
+                        payload["observed_debit"] = (observed_connects[0] - observed_connects[1]
+                            if observed_connects and None not in observed_connects and observed_connects[0] >= observed_connects[1]
+                            else None)
+                        payload["proof"] = detail[:300]
+                        db.execute("INSERT INTO events(label,info,created_at) VALUES(?,?,?)",
+                                   ("Отправка Kwork подтверждена", json.dumps(payload, ensure_ascii=False), now()))
 
     def proposal_rows(self, limit=12):
         return self.query("SELECT * FROM offers ORDER BY changed_at DESC LIMIT ?", (limit,))

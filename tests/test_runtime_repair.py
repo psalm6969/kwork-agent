@@ -50,6 +50,9 @@ def test_escalation():
     with pytest.raises(codex.CodexError):
         universal.validate_plan(dict(criteria=["ok"],workers=[job]))
     job.update(justification="Concurrent updates across both files risk silent corruption of persistent customer financial records")
+    with pytest.raises(codex.CodexError):
+        universal.validate_plan(dict(criteria=["ok"],workers=[job]))
+    job["tier"] = 4
     assert universal.validate_plan(dict(criteria=["ok"],workers=[job])) == (0,)
 
 

@@ -91,7 +91,9 @@ def keep_project(discovered, project):
     best, other = (project, previous) if len(project.description) > len(previous.description) else (previous, project)
     discovered[key] = replace(best, published_at=best.published_at or other.published_at, category=best.category or other.category,
                               budget_min=best.budget_min if best.budget_min is not None else other.budget_min,
-                              budget_max=best.budget_max if best.budget_max is not None else other.budget_max)
+                              budget_max=best.budget_max if best.budget_max is not None else other.budget_max,
+                              proposal_count=project.proposal_count if project.proposal_count is not None else previous.proposal_count,
+                              connect_cost=project.connect_cost if project.connect_cost is not None else previous.connect_cost)
 
 
 @dataclass

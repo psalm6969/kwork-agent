@@ -177,3 +177,36 @@ def test_browser_confirms_filters_and_stops_if_pagination_loses_them(tmp_path, m
 
     asyncio.run(exercise())
     assert requested == list(pages)
+
+
+def test_offer_history_checks_native_second_page_outside_main(tmp_path, monkeypatch):
+    from playwright.sync_api import sync_playwright
+    from agency import kwork
+    from stage0_kwork_read import open_page
+
+    with sync_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Playwright Chromium is not installed")
+    html = """<h1>Мои отклики</h1><div><a href='/projects/11'>Первый проект</a></div>
+      <div class='pagination'><div class='pagination__item active'>1</div><div class='pagination__item'>2</div>
+      <div class='pagination__item pagination__arrow pagination__arrow--next'>Next</div></div>
+      <script>document.querySelector('.pagination__arrow--next').onclick=()=>{
+      document.querySelector('a').href='/projects/22'; history.pushState(null,'','/offers?page=2');
+      document.querySelector('.pagination__item.active').classList.remove('active');
+      document.querySelectorAll('.pagination__item')[1].classList.add('active');
+      document.querySelector('.pagination__arrow--next').remove();};</script>"""
+    installed = set()
+
+    def fixture(page, path):
+        if page.context not in installed:
+            installed.add(page.context)
+            page.context.route("**/*", lambda route: route.fulfill(status=200, content_type="text/html; charset=utf-8", body=html))
+        open_page(page, path)
+
+    monkeypatch.setattr(kwork, "open_page", fixture)
+    adapter = Kwork(tmp_path, browser="chromium", permit=lambda operation: operation == "history")
+    with adapter._page(operation="history") as page:
+        assert adapter._history(page, "22", verify_absence=True)
+        assert page.url.endswith("/offers?page=2")
+        assert not adapter._history(page, "99", verify_absence=True)
+        assert page.url.endswith("/offers?page=2")

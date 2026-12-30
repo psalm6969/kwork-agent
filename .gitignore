@@ -1,4 +1,5 @@
 # Local execution, private state and authentication
+/graphify-out/
 /state/
 /orders/
 /.venv/

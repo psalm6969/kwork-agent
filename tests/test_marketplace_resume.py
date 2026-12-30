@@ -249,8 +249,8 @@ def test_scheduler_defers_orders_until_quota_is_known(tmp_path, monkeypatch):
     asyncio.run(scheduler(agency))
     assert calls == ["first", "first", "first", "second"]
     assert len(launches) == 2 and len(probes) == 4
-    assert (probes[1] - probes[0]).total_seconds() >= 600
-    assert (probes[2] - probes[1]).total_seconds() >= 600
+    assert 20 <= (probes[1] - probes[0]).total_seconds() < 60
+    assert 20 <= (probes[2] - probes[1]).total_seconds() < 60
     assert store.query("SELECT id,state,attempts FROM tasks ORDER BY id") == [
         {"id": ids[0], "state": "done", "attempts": 3},
         {"id": ids[1], "state": "done", "attempts": 1}]

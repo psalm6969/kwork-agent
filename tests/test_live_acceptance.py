@@ -25,6 +25,9 @@ DRAFT = {"title": "Очистка книги Excel", "body": BODY, "price": 750,
 
 def operation(root):
     store = Store(root / "test.sqlite3")
+    # The commercial gate requires a verified fee. This is test data, not
+    # a claim about Kwork's current real-world commission.
+    store.update(confirmed_fee_pct=20)
     store.confirm_kwork_connects(2, (date.today() + timedelta(days=30)).isoformat(), source="fixture")
     orders = OrderExecutor(root / "orders", store)
     agency = Agency(store, [], stop_file=root / "stop.flag", orders=orders, external_writes=False)
@@ -45,6 +48,11 @@ def test_only_explicit_free_balance_and_debit_allow_the_click(monkeypatch):
     monkeypatch.setattr(adapter, "_page", lambda **_: nullcontext(page))
     monkeypatch.setattr(adapter, "_history", Mock(return_value=False))
     monkeypatch.setattr(adapter, "_fill", Mock(return_value=button))
+    result = adapter._submit(Proposal("98", DRAFT["title"], BODY, 750, 2), gate)
+    assert result.state == "blocked" and "бесплатного" in result.detail
+    gate.assert_not_called()
+    button.click.assert_not_called()
+    adapter.connect_budget = lambda: None
     result = adapter._submit(Proposal("98", DRAFT["title"], BODY, 750, 2), gate)
     assert result.state == "blocked" and "бесплатного" in result.detail
     gate.assert_not_called()
@@ -158,4 +166,5 @@ def test_pilot_preserves_score_and_sends_once_with_test_transport(tmp_path, monk
     assert store.query("SELECT DISTINCT role FROM dag_runs ORDER BY role") == [
         {"role": "Analyst"}]
     assert owner.stopped() and store.settings()["mode"] == "dry_run"
-    assert any("Отклик #98" in call.args[0] for call in notice.await_args_list)
+    assert store.query("SELECT 1 FROM events WHERE label='Отправка Kwork подтверждена'")
+    assert not any("Отклик #98" in call.args[0] for call in notice.await_args_list)

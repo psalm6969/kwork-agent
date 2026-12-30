@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from agency.engine import Agency
 from agency.market_orders import MarketOrders
 from agency.orders import OrderExecutor
-from agency.platform import MarketplaceAttachment, MarketplaceDetails, MarketplaceMessage, MarketplaceRef, Submission
+from agency.platform import MarketplaceAttachment, MarketplaceDetails, MarketplaceMessage, MarketplaceRef, MarketplaceTransfer, Submission
 from agency.store import Store
 
 
@@ -19,6 +19,7 @@ def test_full_auto_order_revision_and_receipt_at_zero_connects(tmp_path):
         state = "active"
         revision = "first"
         payments = ()
+        delivery_revision_atomic = supports_transfer_evidence = supports_delivery_snapshot = True
 
         async def list_orders(self):
             return [ref]
@@ -28,18 +29,24 @@ def test_full_auto_order_revision_and_receipt_at_zero_connects(tmp_path):
             return MarketplaceDetails(ref, "Сводка продаж по сумме и категории в CSV", (), (source,),
                                       self.state, 100000, self.payments, None, self.revision)
 
-        async def download_order_attachment(self, target, attachment, path, before):
+        async def download_order_attachment(self, target, attachment, path, before, *, expected_revision, record_saved):
             assert target.key == ref.key and attachment == source
             before()
             path.write_text(f"category,amount\nA,{10 if self.revision == 'first' else 11}\n", encoding="utf-8")
+            from agency.orders import digest
+            assert expected_revision
+            record_saved(digest(path))
             return Submission("confirmed", "Fixture attachment")
 
-        async def deliver_order_file(self, target, path, before):
-            before()
+        async def deliver_order_file(self, target, path, before, *, expected_revision, expected_sha256):
+            from agency.orders import digest
+            assert expected_revision and digest(path) == expected_sha256
+            before({"receipts": [str(i+1) for i in range(len(uploads))]})
             before()
             uploads.append(path.read_text(encoding="utf-8-sig"))
             self.state = "submitted"
-            return Submission("confirmed", "Fixture delivery")
+            return Submission("confirmed", "Fixture delivery", transfer=MarketplaceTransfer(
+                str(len(uploads)), path.name, expected_sha256, "submitted"))
 
     async def check():
         store = Store(tmp_path / "db")
@@ -82,17 +89,27 @@ def test_production_project_route_and_qa(tmp_path):
     from agency.wasm import PythonGuest
     from agency.assessment import execution_spec, supports_offer
 
+    messages=[]
+    received=[]
     class Offline:
         async def run(self, task, prompt, schema):
-            if schema == PLAN:
+            if "confirmed_terms" in schema["properties"]:
+                answer=dict(requirements_changed=True,confirmed_terms=["Cube instead of square"],
+                            questions=["PDF?"] if "PDF?" in prompt else [],proposed_changes=[],draft_answer="")
+            elif "blockers" in schema["properties"]:
+                answer=dict(ready=True,blockers=[],message="")
+            elif schema == PLAN:
+                received.append(("QA","Cube instead" in prompt))
                 answer = dict(uncertainties=[], cases=[
                     dict(criterion="square", entry="main.py", arguments=[str(n)], stdin="",
-                         expected_json=json.dumps({"square": n*n})) for n in (0, -3, 8)])
+                         expected_json=json.dumps({"square": n**(3 if "Cube instead" in prompt else 2)})) for n in (0, -3, 8)])
             else:
+                received.append(("Developer","Cube instead" in prompt))
+                power=3 if "Cube instead" in prompt else 2
                 answer = dict(summary="square", limitations="", commands=[
                     dict(argv=["python", "main.py", "4"], stdin="")],
                     edits=[dict(path="main.py", delete=False,
-                                text="import sys,json\nprint(json.dumps(dict(square=int(sys.argv[1])**2)))")])
+                                text=f"import sys,json\nprint(json.dumps(dict(square=int(sys.argv[1])**{power})))")])
             return CodexResult(answer, "offline", "low", 0, {})
 
     ref = MarketplaceRef("79", "/track?id=79", "Python")
@@ -103,7 +120,7 @@ def test_production_project_route_and_qa(tmp_path):
         name = "kwork"
 
         async def read_order(self, target):
-            return MarketplaceDetails(target, brief, attachments=(source,), observed_state="active")
+            return MarketplaceDetails(target, brief, messages=tuple(messages), attachments=(source,), observed_state="active")
 
         async def download_order_attachment(self, target, item, path, before):
             before()
@@ -134,7 +151,24 @@ def test_production_project_route_and_qa(tmp_path):
         assert (await bridge.advance("kwork", ref.key))["state"] == "queued"
         assert await agency.process_batch()
         assert orders.verified_delivery(pending["order"]).name == "project.zip"
-        assert (await bridge.advance("kwork", ref.key))["state"] == "approval_required"
+        first=await bridge.advance("kwork",ref.key)
+        assert first["state"]=="approval_required"
+        messages.append(MarketplaceMessage("m1","Cube instead of square. Keep key square.","inbound"))
+        for idx in (1,2):
+            if idx==2:
+                messages.append(MarketplaceMessage("m2","Can we add PDF?","inbound"))
+            changed=await bridge.advance("kwork",ref.key)
+            assert changed["order"]!=pending["order"]
+            assert bridge.actions.get(first["action"])["state"]=="stale"
+            assert await bridge._automatic_action(changed["actions"][0])
+            assert (await bridge.advance("kwork",ref.key))["state"]=="queued"
+            await agency.process_batch()
+            if idx==1:
+                assert orders.verified_delivery(changed["order"]).name=="project.zip"
+                assert received==[("QA",False),("Developer",False),("QA",True),("Developer",True)]
+            else:
+                assert len(received)==4
+                assert store.query("SELECT status FROM orders WHERE id=?",(changed["order"],))[0]["status"]=="needs_review"
     asyncio.run(check())
 
 

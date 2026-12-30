@@ -3,7 +3,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -29,7 +29,7 @@ def test_codex_subprocess_boundary(tmp_path, monkeypatch):
         monkeypatch.setenv(key, value)
     client = codex.Codex(tmp_path / "skills")
     monkeypatch.setattr(client, "check_login", AsyncMock(return_value=True))
-    monkeypatch.setattr(client, "quota", AsyncMock(return_value={"quota": {"primary": {"used_percent": 0}}, "limit_reached": False}))
+    monkeypatch.setattr(client, "quota", AsyncMock(return_value={"quota": {"primary": {"used_percent": 0}}, "limit_reached": False, "subscription_only": True}))
     monkeypatch.setattr(codex, "command", lambda: ["fixture"])
     launches = []
 
@@ -41,12 +41,18 @@ def test_codex_subprocess_boundary(tmp_path, monkeypatch):
         assert {"--ephemeral", "--ignore-user-config", "--skip-git-repo-check"} <= set(args)
         assert args[args.index("--sandbox") + 1] == "read-only"
         assert args[args.index("-a") + 1] == "never"
-        assert 'web_search="disabled"' in args
+        assert args[args.index("--web-search")+1] == "disabled"
+        assert {"--no-subagents", "--no-read-memories"} <= set(args)
         disabled = {args[i + 1] for i, arg in enumerate(args) if arg == "--disable"}
-        assert {"shell_tool", "plugins", "browser_use", "multi_agent"} <= disabled
+        assert {"shell_tool", "plugins", "browser_use"} <= disabled
         launches.append(folder)
         (folder / "result.json").write_text("{}", encoding="utf-8")
-        return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"", b"")))
+        stdout = asyncio.StreamReader()
+        stdout.feed_data(b'{"method":"account/updated","params":{"authMode":"chatgpt"}}\n')
+        stdout.feed_eof()
+        return SimpleNamespace(returncode=0, wait=AsyncMock(return_value=0), stdout=stdout,
+                               stderr=SimpleNamespace(read=AsyncMock(return_value=b"")),
+                               stdin=SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock()))
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", intercept)
     asyncio.run(client.run("execution", "Public", {}))

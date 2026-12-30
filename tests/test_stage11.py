@@ -19,7 +19,9 @@ def test_ceiling(effort):
         authorize("gpt-6.3-astra", effort)
     with pytest.raises(CodexError):
         authorize("unknown", "low")
-    assert authorize("gpt-6.3-astra", "high") == u.TIERS[-1]
+    with pytest.raises(CodexError):
+        authorize("gpt-6.3-astra", "high")
+    assert authorize("gpt-6.2-sol", "high") == u.TIERS[-1]
 
 
 def job(path):
@@ -121,7 +123,7 @@ def test_greenfield_stop_qa_and_resume(tmp_path, monkeypatch):
     calls = []
     model = Codex("skills")
     async def quota():
-        return {"quota":{"primary":{"used_percent":1}}, "limit_reached":False}
+        return {"subscription_only":True, "quota":{"primary":{"used_percent":1}}, "limit_reached":False}
     async def proposal(*args, **kwargs):
         assert "hidden" not in repr(args[1:])
         calls.append(1)

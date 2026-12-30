@@ -6,7 +6,7 @@ import time
 from contextlib import asynccontextmanager, AsyncExitStack
 
 from .codex import (CodexError, CodexLimitError, authorize, command, environment,
-                    official_limit, utc_stamp, routing_event)
+                    require_subscription, utc_stamp, routing_event)
 
 
 class Session:
@@ -15,10 +15,26 @@ class Session:
         self.pair = authorize(*pair)
         self.reason = reason
         self.thread = self.turn = None
+        self.cumulative = {}
+        self.baseline = {}
+        self.usage = {"incomplete": True}
         self.seq = 0
         self.tools = None
         self.stderr_reason = None
         self.audit = dict(requested_model=pair[0], requested_effort=pair[1],actual_model=None,actual_effort=None)
+
+    def account(self, data):
+        if data.get("threadId") != self.thread or not self.turn or data.get("turnId") != self.turn:
+            self.usage["incomplete"] = True
+            return
+        total = data.get("tokenUsage", {}).get("total") or {}
+        counters = {k:v for k,v in total.items() if k.endswith("Tokens") and type(v) is int and v >= 0}
+        if "totalTokens" not in counters or any(counters.get(k,-1)<v for k,v in self.cumulative.items()):
+            self.usage["incomplete"] = True
+            return
+        self.cumulative = counters
+        for key,value in counters.items():
+            self.usage[key] = value-self.baseline.get(key,0)
 
     async def send(self, method, params, request=True):
         self.seq += 1
@@ -43,14 +59,17 @@ class Session:
             method, data = msg.get("method"), msg.get("params", {})
             if method in {"account/updated","account/rateLimits/updated"}:
                 self.model.notification(msg)
-                if (completed and method == "account/updated"
+                if (method == "account/updated"
                         and (data.get("reason") != "workspaceRoutingReady" or data.get("authMode") != "chatgpt")):
                     raise CodexLimitError("Account changed during turn")
-                if completed and method == "account/rateLimits/updated":
+                if method == "account/rateLimits/updated":
                     from .codex_probe import limits
-                    blocked, reset = official_limit(limits(data.get("rateLimits", {})))
-                    if blocked:
-                        raise CodexLimitError("Provider limit", retry_at=reset)
+                    try:
+                        require_subscription(limits(data.get("rateLimits", {})))
+                    except CodexLimitError:
+                        self.model._quota_cache = None
+                        self.audit["blocked"] = True
+                        raise
             if completed and method == "item/completed" and data["item"]["type"] == "webSearch":
                 if not getattr(self.tools, "public", False) or data["threadId"] != self.thread:
                     raise CodexError("Unexpected search outside public research")
@@ -90,7 +109,7 @@ class Session:
             if msg.get("id") == self.seq and not completed:
                 return msg["result"]
             if method == "thread/tokenUsage/updated":
-                self.usage = data["tokenUsage"]["last"]
+                self.account(data)
             if method == "item/completed" and data["item"]["type"] == "agentMessage":
                 self.output = data["item"]["text"]
             if method == "turn/completed" and completed:
@@ -113,6 +132,7 @@ class Session:
     async def open(self):
         self.guard()
         name, effort = authorize(*self.pair)
+        require_subscription(await self.model.quota())
         public = getattr(self.tools, "public", False)
         with tempfile.TemporaryDirectory(prefix="agency-rpc-") as root:
             self.proc = await asyncio.create_subprocess_exec(
@@ -174,20 +194,19 @@ class Session:
             name, effort = authorize(*self.pair)
             if model._official_pause > time.time():
                 raise CodexLimitError("Provider paused", retry_at=model._official_pause, launched=False)
+            model._quota_cache = None
             quota = await model.quota()
-            if quota.get("read_error"):
-                from .codex import QuotaReadError
-                raise QuotaReadError(quota.get("status","unavailable"))
-            blocked, reset = official_limit(quota)
-            if (blocked or not quota.get("subscription_only") or not quota.get("quota")
-                    or quota.get("limit_reached") is not False or not await model.check_login()):
-                raise CodexLimitError("Subscription unavailable", retry_at=reset, launched=False)
+            require_subscription(quota)
+            if not await model.check_login():
+                raise CodexError("Subscription login unavailable")
             self.guard()
             prompt = json.dumps(payload, ensure_ascii=False)
             journal = model.journal
             run = journal.codex_context(name, effort, prompt, schema)
             update = lambda **kw: journal.codex_update(run, **kw)
-            self.usage, self.output = {}, ""
+            self.baseline = self.cumulative
+            self.usage, self.output, self.turn = {}, "", None
+            self.audit.update(actual_model=None, actual_effort=None)
             previous_calls = self.tools.calls if self.tools else 0
             previous_bytes = getattr(self.tools,"tool_bytes",0)
             reader = getattr(self.tools,"reader",None)
@@ -209,11 +228,13 @@ class Session:
                 state = "done"
                 return result
             except CodexLimitError as exc:
-                model._official_pause = exc.retry_at or time.time()+600
+                if exc.launched or "Официальный" in str(exc):
+                    model._official_pause = exc.retry_at or time.time()+600
                 raise
             finally:
                 update(ended_at=utc_stamp(), state=state, usage=json.dumps({
-                    **self.usage, **self.audit, "turn_id":self.turn, "routing":self.reason,
+                    **self.usage, **self.audit,
+                    "incomplete": bool(self.usage.get("incomplete") or state != "done" or "totalTokens" not in self.usage), "turn_id":self.turn, "routing":self.reason,
                     "tool_calls":self.tools.calls-previous_calls if self.tools else 0,
                     "native_searches":getattr(self.tools,"search_count",0)-previous_searches,
                     "tool_text_bytes":getattr(self.tools,"tool_bytes",0)-previous_bytes,

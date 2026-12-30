@@ -110,6 +110,13 @@ def test_commercial_decisions(tmp_path):
     assert "daily_left" not in resources(agency)
     row["estimate"]["outlook"]="viable"
     assert decision(agency,card,row)["decision"]=="APPROVE"
+    # A saved decision already contains technical.score. Re-evaluating it
+    # must be idempotent and must not raise duplicate-keyword TypeError.
+    row.update(decision(agency,card,row))
+    row["technical"]["score"] = 10
+    repeated = decision(agency,card,row)
+    assert repeated["decision"] == "APPROVE"
+    assert repeated["technical"]["score"] == row["score"] == 90
     assert decision(agency,replace(card,description="взлом"),row)["decision"]=="REJECT"
     assert decision(agency,replace(card,description="Excel, только VBA"),row)["decision"]=="REJECT"
     assert decision(agency,replace(card,budget_max=100),row)["decision"]=="REJECT"
@@ -179,7 +186,7 @@ def test_universal_table(tmp_path, monkeypatch):
     (orders.workspace("test")/"input/data.csv").write_text("n\n3\n")
     calls=[]
     async def quota():
-        return {"quota":{"primary":{"used_percent":0}},"limit_reached":False}
+        return {"subscription_only":True,"quota":{"primary":{"used_percent":0}},"limit_reached":False}
     async def develop(*args,**kwargs):
         calls.append(args[4])
         doc = {"sheets":{"Report":[["n"],[len(calls)+1]]}}

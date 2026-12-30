@@ -12,13 +12,13 @@ from .toolbox import Toolbox
 from .intelligent import fingerprint_of
 
 from .project_flow import PATCH, TEXT
-from .project_runtime import RASTER, edit, safe
+from .project_runtime import ExportError, RASTER, edit, safe
 from .wasm import GuestError
 
 from .workspace import perform
 
 TIERS = [route("simple"), ("gpt-6-luna","medium"), route("analysis"),
-         route("execution"), route("complex"), ("gpt-6.3-astra","medium"), ("gpt-6.3-astra","high")]
+         route("execution"), route("complex")]
 SKILLS = ("order-execution", "data-quality-check", "system-analysis", "bi-analytics",
           "b2b-lead-research", "resource-management")
 STRINGS = {"type":"array", "items":TEXT}
@@ -38,23 +38,7 @@ def escalation(job, feedback):
     words = set(re.findall(r"[^\W\d_]{4,}",reason))
     if len(words) < 4:
         return False
-    if tier < 5:
-        return True
-    # Require a substantive explanation plus independently observable scope or prior failure.
-    hard = len(job["paths"]) > 1 or bool(job["depends"])
-    retry = bool(feedback.get("last"))
-    if tier == 6:
-        # A plan cannot manufacture evidence of an actual failed run in the supervisor.
-        if "last" in feedback:
-            last = feedback["last"]
-            failed = last.get("failure") if isinstance(last,dict) else None
-            affected = [p for p in job["paths"] if p.casefold() in reason]
-            if not failed or len(affected)<2 or str(failed).casefold() not in reason:
-                return False
-        if not re.search(r"concurrent|transaction|race condition|atomic|deadlock|locking|конкурент|транзакц|блокиров|атомар",reason):
-            return False
-    risk = re.search("risk|loss|corrupt|uncertain|ambig|failure|integrity|race|риск|потер|искаж|неяс|неопредел|ошиб|целост",reason)
-    return bool((hard or retry) and risk and len(words) >= (10 if tier==6 else 6))
+    return tier < len(TIERS)
 
 
 def validate_plan(plan,feedback=None):
@@ -138,9 +122,14 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                "Final checks run in fresh containers without installed dependencies.",
                "files":public_tree(tree),
                "feedback":feedback,"public_search":public,"suggested_topic":public_topic}
+    from .project_runtime import BASE, EXTRA, SPECIAL, NODE
+    context["delivery_policy"] = dict(extensions=BASE+EXTRA, special_names=SPECIAL,
+        cli=[".py",*NODE], path="max 140 chars, 8 levels, no links or hidden names. Path id = first 16 hex of SHA256 UTF8 relative path.",
+        temporary="Use /tmp. node_modules, __pycache__, .pytest_cache, .git, .venv excluded. vendor validated. Test clean installs.")
+    from .source_archive import SourceArchive
+    drafts = SourceArchive(worker.store,key)
     archive = None
     if public or public_topic:
-        from .source_archive import SourceArchive
         archive = SourceArchive(worker.store,key.split("/universal-attempt/")[0])
     def tools(base):
         return Toolbox(runtime,base,guard,model,SKILLS,public,public_topic,archive=archive)
@@ -162,10 +151,7 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                 "skills":SKILLS,"task":"Inspect via terminal without edits. Set acceptance criteria and select technologies. Work alone "
                 "(workers=[]) unless splitting is useful. Otherwise assign non-overlapping exact file paths, "
                 "zero-based dependency indices, specialty, lowest sufficient tier index and complexity rationale. "
-                "Explain complexity and risks in detail for tiers above 2. Reserve tiers 5-6 for complex multi-file or dependent high risk work. Max 8 workers."}, PLAN), guard)
-            for job in result["workers"]:
-                if job["tier"] == 6 and not escalation(job,feedback):
-                    job["tier"] = 3
+                "Explain complexity and risks in detail for tiers above 2. Max 8 workers."}, PLAN), guard)
             validate_plan(result,feedback)
             return result
 
@@ -180,15 +166,13 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                 async def propose(_):
                     if box.tree != current:
                         await box.reset(current)
-                    if public and archive:
-                        box.checkpoint = root+"/"+prefix
-                        saved = archive.workspace(box.checkpoint)
-                        if saved is not None:
-                            from .project_runtime import validate
-                            restored = validate(saved) if saved else {}
-                            if label!="lead" and any(e["path"] not in job["paths"] for e in changes(current,restored)):
-                                raise CodexError("Checkpoint outside assignment")
-                            await box.reset(restored)
+                    box.drafts = drafts
+                    box.checkpoint = root+"/"+prefix
+                    saved = drafts.workspace(box.checkpoint)
+                    if saved is not None:
+                        if label!="lead" and any(e["path"] not in job["paths"] for e in changes(current,saved)):
+                            raise CodexError("Checkpoint outside assignment")
+                        await box.reset(saved)
                     session = await session_factory()
                     recovered = {}
                     first_turn = step==0 or not getattr(session,"has_work_context",False)
@@ -227,13 +211,20 @@ async def develop(worker, key, brief, tree, feedback, guard, *, public_topic=Non
                         "Return finish=true and reproducible offline tests (argv and stdin) when ready."}, ACTION),guard)
                     session.has_work_context = True
                     if box.proc:
-                        try:
-                            action["edits"] = changes(current,await box.snapshot())
-                        except GuestError:
-                            if not public or action["commands"]:
-                                raise
-                            # A blocked research report must not promote an unchecked workspace.
-                            raise CodexError("Research incomplete: no validated deliverable; workspace review required") from None
+                        for attempt in range(2):
+                            guard()
+                            try:
+                                snapshot = await box.snapshot()
+                            except ExportError as exc:
+                                if attempt:
+                                    raise
+                                action = await guarded(session.ask({"repair":str(exc),
+                                    "task":"Fix export in this same terminal. Keep required files. Re-run checks."}, ACTION),guard)
+                                continue
+                            guard()
+                            drafts.save_workspace(box.checkpoint,snapshot)
+                            action["edits"] = changes(current,snapshot)
+                            break
                     action.setdefault("edits",[])
                     if not action["edits"] and not current:
                         action["finish"] = False

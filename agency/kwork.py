@@ -63,6 +63,14 @@ _LIST_PARAMS = {"a", "c", "page", "p", "sort", "order", "orderBy", "sortBy", "di
 _RUBRIC_PATHS = {"favorites": "/projects?a=1", "all": "/projects?c=all"}
 _RUBRIC_RADIOS = {"favorites": "mine", "all": "all"}
 _OFFER_LABELS = {"all": "все предложения", "new": "новые"}
+_PORTFOLIO_HEADING = re.compile(r"^Загрузите работы в портфолио рубрики$", re.I)
+
+
+def portfolio_requirement(text):
+    if not any(_PORTFOLIO_HEADING.fullmatch(line.strip()) for line in text.splitlines()):
+        return None
+    match = re.search(r"У вас нет портфолио в рубрике\s+([^\n.]{1,100}?)\s+и в смежных рубриках", text, re.I)
+    return match[1].strip() if match else "рубрика не указана"
 
 
 def connects_observation(text):
@@ -106,12 +114,20 @@ def parse_card(project_id: str, title: str, text: str, *, published_at=None, cat
     ceiling = amount(r"Допустимый(?: бюджет)?:\s*(?:до\s*)?" + _MONEY)
     if desired is None:
         desired = amount(r"(?m)^\s*Цена\s*" + _MONEY)
-    time = re.search(r"Осталось:\s*([^\n]+?)(?:\s*Предложений:|$)", text, re.M)
+    time = re.search(r"Осталось:\s*([^\n]+?)(?:\s*(?:Предложений|Откликов):|$)", text, re.M)
+    # The rendered card must contain an explicit label; absence means unknown.
+    def explicit_count(pattern):
+        values = {int(m[1]) for m in re.finditer(pattern, text, re.I | re.M)}
+        return next(iter(values)) if len(values) == 1 else None
+
+    proposals = explicit_count(r"^\s*(?:Предложений|Откликов)(?:\s+на\s+проект)?\s*:\s*(\d+)\s*$")
+    cost = explicit_count(r"^\s*(?:Стоимость отклика|Цена отклика|Будет списано|Спишется)\s*:?\s*(\d+)\s+(?:бесплатн\w*\s+)?коннект\w*\.?\s*$")
     relevant = text.split(title, 1)[-1]
     description = re.split(r"Желаемый бюджет:|^\s*Цена\s|Допустимый:|Покупатель:|Осталось:", relevant, maxsplit=1, flags=re.M)[0]
     return Project("kwork", project_id, f"{BASE}/projects/{project_id}/view", title,
                    re.sub(r"\s*(?:Показать полностью|Скрыть)\s*$", "", description.strip()),
-                   desired, ceiling or desired, time[1].strip() if time else None, published_at, category)
+                   desired, ceiling or desired, time[1].strip() if time else None, published_at, category,
+                   proposals, cost)
 
 
 class Kwork(Exchange):
@@ -181,12 +197,19 @@ class Kwork(Exchange):
     @staticmethod
     def _read_connects(page):
         widgets = page.locator("header [data-connects-balance], nav [data-connects-balance], "
-                               "aside [data-connects-balance], [role='banner'] [data-free-connects]").filter(visible=True)
+                               "aside [data-connects-balance], [role='banner'] [data-free-connects], .connects-points__connects").filter(visible=True)
         candidates = []
         for widget in widgets.all():
             raw = widget.get_attribute("data-free-connects")
             explicit = int(raw) if raw and re.fullmatch(r"\d{1,4}", raw) else None
-            balance = parse_balance(widget.inner_text(), explicit)
+            text = widget.inner_text()
+            count = re.fullmatch(r"\s*Коннекты\s+(\d{1,4})\s+из\s+(\d{1,4})\s*", text)
+            if count:
+                left, cap = map(int, count.groups())
+                if left > cap or explicit is not None and explicit != left:
+                    return None, "противоречивые значения бесплатного остатка"
+                explicit = left
+            balance = parse_balance(text, explicit)
             if balance.note:
                 return None, "противоречивые значения бесплатного остатка"
             candidates.append(balance.free)
@@ -242,6 +265,7 @@ class Kwork(Exchange):
         if control.count() != 1 or self._ui_disabled(control):
             raise PlatformError("Следующий элемент пагинации Kwork не подтверждён")
         ids = self._listing_ids(page)
+        prior_page = parse_qs(urlsplit(page.url).query).get("page", ["1"])
         if not ids:
             raise PlatformError("Карточки текущей страницы Kwork не подтверждены")
         rejected = []
@@ -268,7 +292,15 @@ class Kwork(Exchange):
                     raise PlatformError("Следующая выдача Kwork не подтвердилась после штатного перехода") from None
             if rejected:
                 raise PlatformError(f"http_{rejected[0]}")
-            listing_path(page.url)
+            if operation == "history":
+                destination = urlsplit(page.url)
+                params = parse_qs(destination.query)
+                if ((destination.scheme, destination.netloc, destination.path.rstrip("/")) != ("https", "kwork.ru", "/offers")
+                        or set(params) != {"page"} or len(prior_page) != 1 or not prior_page[0].isdigit()
+                        or params["page"] != [str(int(prior_page[0]) + 1)]):
+                    raise PlatformError("Следующая страница истории откликов не подтверждена")
+            else:
+                listing_path(page.url)
             if self.require_authenticated:
                 assert_session(page)
         finally:
@@ -410,24 +442,39 @@ class Kwork(Exchange):
     def _detail(self, project_id):
         self._id(project_id)
         with self._page(operation="detail") as page:
-            open_page(page, f"/projects/{project_id}/view")
-            budget = page.get_by_text(re.compile(r"Желаемый бюджет|Допустимый|Цена|Предложить услугу|проект уже закрыт", re.I))
-            budget.filter(visible=True).first.wait_for(timeout=12000)
-            if page.get_by_text(_ACCESS).filter(visible=True).first.is_visible():
-                raise PlatformError("Карточка закрыта или требуется проверка доступа")
-            title = page.title().removesuffix(" - Kwork")
-            card = page.locator("app-want-page").first
-            content = card.inner_text() if card.is_visible() else page.locator("body").inner_text()
-            if not title or title not in content:
-                raise PlatformError("Не удалось распознать карточку Kwork")
-            return parse_card(project_id, title, content)
+            return self._read_detail(page, project_id)
+
+    def _read_detail(self, page, project_id):
+        self._id(project_id)
+        self._require("detail")
+        open_page(page, f"/projects/{project_id}/view")
+        if urlsplit(page.url).path.rstrip("/") != f"/projects/{project_id}/view":
+            raise PlatformError("Kwork открыл другую карточку проекта")
+        if self.require_authenticated:
+            assert_session(page)
+        budget = page.get_by_text(re.compile(r"Желаемый бюджет|Допустимый|Цена|Предложить услугу|проект уже закрыт", re.I))
+        budget.filter(visible=True).first.wait_for(timeout=12000)
+        if page.get_by_text(_ACCESS).filter(visible=True).first.is_visible():
+            raise PlatformError("Карточка закрыта или требуется проверка доступа")
+        title = page.title().removesuffix(" - Kwork")
+        card = page.locator("app-want-page").first
+        content = card.inner_text() if card.is_visible() else page.locator("body").inner_text()
+        if not title or title not in content:
+            raise PlatformError("Не удалось распознать карточку Kwork")
+        categories = page.locator('[itemprop="articleSection"]').filter(visible=True).all_inner_texts()
+        dates = page.locator('time[itemprop="datePublished"][datetime]').filter(visible=True).all()
+        return parse_card(project_id, title, content,
+                          published_at=dates[0].get_attribute("datetime") if len(dates) == 1 else None,
+                          category=categories[0].strip() if len(categories) == 1 else None)
 
     async def detail(self, project_id):
         return await drain_thread(self._detail, project_id)
 
-    @staticmethod
-    def _history(page, project_id, wait=False, verify_absence=False):
+    def _history(self, page, project_id, wait=False, verify_absence=False):
+        self._require("history")
         open_page(page, "/offers")
+        if urlsplit(page.url).path.rstrip("/") != "/offers":
+            raise PlatformError("Вместо истории открылась другая страница")
         page.get_by_text(re.compile(r"Мои отклики|Мои предложения|У вас пока нет откликов", re.I)).filter(
             visible=True,
         ).first.wait_for(timeout=10000)
@@ -439,18 +486,34 @@ class Kwork(Exchange):
             try:
                 link.wait_for(timeout=16000)
             except Error:
-                return False
-        present = link.is_visible()
-        if verify_absence and not present:
+                pass
+        visited = set()
+        for _ in range(100):
+            self._require("history")
+            ids = tuple(self._listing_ids(page))
+            if link.is_visible() and project_id in ids:
+                return True
             empty = page.get_by_text(re.compile(r"^У вас пока нет откликов[.!]?$", re.I)).filter(visible=True).first
-            rows = page.locator('main a[href*="/projects/"]').filter(visible=True).first
-            if not (empty.is_visible() or rows.is_visible()):
+            if not ids:
+                if empty.is_visible() and not visited:
+                    return False
                 raise PlatformError("Не удалось подтвердить загрузку истории откликов")
-            more = page.locator('a[rel=next],.pagination,[data-pagination]').or_(page.get_by_role(
+            if ids in visited:
+                raise PlatformError("История откликов повторила страницу")
+            visited.add(ids)
+            following = self._ui_next(page)
+            if following.count() == 1 and not self._ui_disabled(following):
+                self._navigate_ui_next(page, operation="history")
+                continue
+            if following.count() > 1:
+                raise PlatformError("Несколько элементов следующей страницы истории")
+            pager = page.locator(".pagination").filter(visible=True)
+            more = page.locator('a[rel=next],[data-pagination]').or_(page.get_by_role(
                 "button", name=re.compile(r"^(?:показать|загрузить) ещё$|^далее$", re.I))).filter(visible=True).first
-            if more.is_visible():
-                raise PlatformError("История откликов может содержать другие страницы")
-        return present
+            if not more.is_visible() and ((not pager.count()) or self._at_visible_page_boundary(page)):
+                return False
+            raise PlatformError("История откликов может содержать другие страницы")
+        raise PlatformError("Не подтверждён конец истории откликов")
 
     def _reconcile(self, project_id):
         self._id(project_id)
@@ -482,6 +545,7 @@ class Kwork(Exchange):
         open_page(page, f"/new_offer?project={offer.project_id}")
         destination = urlsplit(page.url)
         if destination.path.rstrip("/") != "/new_offer" or parse_qs(destination.query).get("project") != [offer.project_id]:
+            self._check_portfolio_gate(page, offer.project_id)
             raise PlatformError("ID проекта в форме не подтверждён")
         self._guard_form(page)
         body = self._one(page.locator('[contenteditable=true][placeholder^="Напишите"]'))
@@ -517,6 +581,25 @@ class Kwork(Exchange):
             raise PlatformError("Кнопка предложения отключена")
         return button
 
+    def _check_portfolio_gate(self, page, project_id):
+        # A project may redirect the direct form URL when a portfolio is
+        # missing. Read the official UI gate; do not upload anything.
+        self._require("detail")
+        open_page(page, f"/projects/{project_id}/view")
+        button = page.locator("span").filter(has_text=re.compile(r"^\s*Предложить\s+услугу\s*$", re.I), visible=True)
+        if button.count() != 1:
+            return
+        self._require("submit")
+        button.click(timeout=8000)
+        target = page.context.pages[-1]
+        try:
+            target.get_by_text(_PORTFOLIO_HEADING).filter(visible=True).first.wait_for(timeout=3000)
+        except Error:
+            return
+        category = portfolio_requirement(target.locator("body").inner_text())
+        if category is not None:
+            raise PlatformError(f"PORTFOLIO_REQUIRED: {category}")
+
     def _submit(self, offer, before_click):
         self._id(offer.project_id)
         attempted = False
@@ -541,13 +624,26 @@ class Kwork(Exchange):
                 button = self._fill(page, offer)
                 # A generic connect total or missing payment banner cannot establish a free debit.
                 form = button.locator("xpath=ancestor::form[1]")
+                if form.count() == 0:
+                    # Observed Kwork new_offer UI uses a Vue DIV instead of a
+                    # native form. Recognize only the exact verified container
+                    # containing the same editable controls and submit button.
+                    container = page.locator("div.offer-individual.modal-individual-offer").filter(visible=True, has=button)
+                    if container.count() == 1 and all(container.locator(selector).filter(visible=True).count() == 1 for selector in (
+                        '[contenteditable=true][placeholder^="Напишите"]',
+                        '[contenteditable=true][placeholder="Введите название заказа"]',
+                        'input[type=tel]', '.duration-select',
+                    )):
+                        form = container
                 if form.count() != 1:
                     raise PlatformError("Форма не подтверждает списание одного бесплатного коннекта")
                 free_quote = form.get_by_text(_FREE_DEBIT).filter(visible=True).count() == 1
                 balance = self.connect_budget() if self.connect_budget is not None else None
                 if balance is not None and balance < 1:
                     raise PlatformError("Нет доступных бесплатных коннектов")
-                if not free_quote and self.connect_budget is None:
+                # A current owner-confirmed free wallet is an alternative to
+                # an explicit free-debit label, but never an absent balance.
+                if not free_quote and (type(balance) is not int or balance < 1):
                     raise PlatformError("Форма не подтверждает списание одного бесплатного коннекта")
                 if self.connect_budget is not None:
                     explicit_costs = {int(match[1]) for match in _CONNECT_DEBIT.finditer(form.inner_text())}

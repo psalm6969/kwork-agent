@@ -159,7 +159,10 @@ def legacy_spec(agency, brief, names):
 def resources(agency):
     cfg = agency.store.settings()
     quota = getattr(agency.codex, "_quota_cache", None)
-    windows = quota[1].get("quota", {}) if quota else {}
+    windows = quota[1].get("quota", {}) if quota and quota[1].get("subscription_only") is True else {}
+    from .codex import Codex
+    if isinstance(agency.codex, Codex) and not agency.codex.has_fresh_quota():
+        windows = {}
     with agency.store.connection() as db:
         slots = max(0, agency.store.active_limit(cfg) - agency.store.active_count(db))
     history = agency.store.query("""SELECT count(*) AS completed, sum(input_tokens) AS input_tokens,
@@ -196,12 +199,17 @@ def economics(agency, project, draft=None, estimate=None):
     hours, calls = bounds("hours"), bounds("calls")
     limits = resources(agency) if estimate else {}
     risks = []
-    if hours and days and hours[0] > 24 * days:
+    if hours and days and hours[1] > 24 * days:
         risks.append("deadline")
     if limits.get("free_slots") == 0:
         risks.append("capacity")
     if any(v == 0 for v in limits.get("headroom_pct", {}).values()):
         risks.append("official_quota")
+    if agency.store.simulation is False and re.search(r"(?i)\b(?:python|javascript|node|cli|api|http|скрипт\w*)\b",project.title+" "+project.description):
+        if limits.get("headroom_pct",{}).get("primary",0)<=0 or not hours or not calls:
+            risks.append("unverified_execution_capacity")
+        if not supports_offer(agency,project.title+" "+project.description):
+            risks.append("no_verified_execution_route")
     units = agency.store.query("SELECT units FROM scout_connects WHERE platform=? AND project_id=?",
                                (project.platform,project.id))
     return {"hours": hours, "machine_hours": hours, "founder_minutes": bounds("founder_minutes"),
@@ -226,7 +234,7 @@ def decision(agency, project, row):
     technical = row.get("technical") or {}
     safety = row.get("safety") or {}
     outlook = estimate.get("outlook")
-    result = {"technical":dict(score=row["score"],**technical),
+    result = {"technical":{**technical, "score":row["score"]},
               "commercial":dict(outlook=outlook,reason=estimate.get("commercial_reason")),
               "safety":safety,"economics":financial}
     def finish(status, why):

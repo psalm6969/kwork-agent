@@ -1,5 +1,6 @@
 """Order-scoped source snapshots. Only the trusted downloader writes response bytes."""
 from datetime import date
+import time
 from hashlib import sha256
 import json
 import subprocess
@@ -22,21 +23,50 @@ class SourceArchive:
             db.execute("""CREATE TABLE IF NOT EXISTS public_workspace(
               scope TEXT, step TEXT, digest TEXT, snapshot BLOB, PRIMARY KEY(scope,step))""")
 
+            db.execute("""CREATE TABLE IF NOT EXISTS workspace_expiry(
+              scope TEXT, step TEXT, expires INTEGER, PRIMARY KEY(scope,step))""")
+            db.execute("""DELETE FROM public_workspace WHERE (scope,step) IN
+                       (SELECT scope,step FROM workspace_expiry WHERE expires<=?)""",(time.time(),))
+            db.execute("DELETE FROM workspace_expiry WHERE expires<=?",(time.time(),))
+
     def save_workspace(self, step, tree):
+        from .project_runtime import validate
+        if not tree:
+            return
+        tree = validate(tree)
         raw = json.dumps(tree,ensure_ascii=False,sort_keys=True).encode()
         if len(raw)>24<<20:
             raise ResearchError("Workspace too large")
-        self.store.write("INSERT OR REPLACE INTO public_workspace VALUES(?,?,?,?)",
-                         (self.scope,step,sha256(raw).hexdigest(),raw))
+        with self.store.connection(immediate=True) as db:
+            old = db.execute("""SELECT snapshot,digest FROM public_workspace JOIN workspace_expiry USING(scope,step)
+                              WHERE scope=? AND step=? AND expires>?""",(self.scope,step,time.time())).fetchone()
+            if old:
+                if self._digest(step,old["snapshot"])!=old["digest"]:
+                    raise ResearchError("Workspace checkpoint changed")
+                if not set(json.loads(old["snapshot"])).issubset(tree):
+                    return
+            db.execute("INSERT OR REPLACE INTO public_workspace VALUES(?,?,?,?)",
+                       (self.scope,step,self._digest(step,raw),raw))
+            db.execute("INSERT OR REPLACE INTO workspace_expiry VALUES(?,?,?)",
+                       (self.scope,step,int(time.time())+86400*7))
+
+    def _digest(self, step, raw):
+        return sha256(json.dumps([self.scope,step,"draft-v2"]).encode()+raw).hexdigest()
 
     def workspace(self, step):
-        rows = self.store.query("SELECT snapshot,digest FROM public_workspace WHERE scope=? AND step=?",
+        rows = self.store.query("""SELECT snapshot,digest,expires FROM public_workspace
+                                LEFT JOIN workspace_expiry USING(scope,step) WHERE scope=? AND step=?""",
                                 (self.scope,step))
         if rows:
+            if rows[0]["expires"] is None:
+                raise ResearchError("Legacy workspace lacks retention metadata")
+            if rows[0]["expires"] <= time.time():
+                return None
             raw = rows[0]["snapshot"]
-            if sha256(raw).hexdigest()!=rows[0]["digest"]:
+            if self._digest(step,raw)!=rows[0]["digest"]:
                 raise ResearchError("Workspace checkpoint changed")
-            return json.loads(raw)
+            from .project_runtime import validate
+            return validate(json.loads(raw))
 
     def searches(self):
         return {row["query"]:json.loads(row["hits"]) for row in self.store.query(

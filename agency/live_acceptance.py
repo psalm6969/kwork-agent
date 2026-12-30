@@ -96,12 +96,13 @@ class LiveAcceptance:
             self.store.error("Telegram", type(exc).__name__)
 
     async def _run(self, notify):
-        from .main import single_worker
+        from .main import single_worker, check_trial
 
         reason = "Сессия завершена"
         entered = False
         try:
             with single_worker(self.state):
+                check_trial(self.store)
                 if self.deadline <= time.monotonic():
                     return
                 entered = True
@@ -179,7 +180,15 @@ class LiveAcceptance:
                     if sent:
                         row = self.store.query("SELECT project_id,status,detail FROM offers WHERE platform='kwork' "
                                                "ORDER BY changed_at DESC LIMIT 1")[0]
-                        await self.notify(notify, f"Отклик #{row['project_id']} · {row['status']} · {row['detail']}")
+                        message = f"Отклик #{row['project_id']} · {row['status']} · {row['detail']}"
+                        if row["status"] == "blocked" and row["detail"].startswith("PORTFOLIO_REQUIRED: "):
+                            category = row["detail"].removeprefix("PORTFOLIO_REQUIRED: ")
+                            message = (f"Отклик #{row['project_id']} не отправлен: требуется портфолио в рубрике «{category}».\n"
+                                       f"https://kwork.ru/projects/{row['project_id']}/view")
+                        # The durable Telegram outbox sends the confirmed receipt,
+                        # including the buttons, in both ordinary and acceptance modes.
+                        if row["status"] != "sent":
+                            await self.notify(notify, message)
                         if row["status"] == "sent" and self.store.query("""SELECT 1 FROM kwork_wallet_uses
                             WHERE project_id=? AND state='spent'""", (row["project_id"],)):
                             from .release import record_kwork_acceptance

@@ -143,7 +143,8 @@ class IntelligentOrders:
             raise OrderError("Universal execution requires independent provider acceptance")
         self.universal = universal
         self.public_topics = dict(public_topics or {})
-        self.project_checks = project_checks or {}
+        self.project_checks = project_checks if project_checks is not None else {}
+        orders.project_checks = self.project_checks
         self.project_runtime = project_runtime
         if not orders.store or not (orders.store.simulation or local_dry_run or semi_auto or full_auto):
             raise OrderError("Требуется Sandbox, явный DRY RUN, SEMI AUTO или FULL AUTO")
@@ -218,7 +219,12 @@ class IntelligentOrders:
         directory = self.orders.workspace(order_id)
         try:
             with order_lock(directory):
-                return await self._locked_run(order_id, directory)
+                from .dag import ORDER_SCOPE
+                token=ORDER_SCOPE.set(None)
+                try:
+                    return await self._locked_run(order_id, directory)
+                finally:
+                    ORDER_SCOPE.reset(token)
         except OSError:
             return OrderResult(order_id, "needs_review", None, None, "Заказ занят или недоступен")
 
@@ -230,8 +236,16 @@ class IntelligentOrders:
         try:
             inputs = OrderInputs(directory)
             brief, spec, request_hashes = read_brief_snapshot(inputs.capture(brief_path), inputs.capture(spec_path))
+            from .dag import ORDER_SCOPE
+            ORDER_SCOPE.set((order_id,fingerprint_of(request_hashes),spec.get("execution_budget")))
+            from .project_qa import prerequisites
+            prerequisites(brief,spec)
             if overdue(spec):
                 return self.orders.result(order_id, "expired", None, None, "Срок заказа истёк")
+            if self.universal and not self.store.simulation:
+                raise OrderError("Universal requires simulation. No fallback")
+            if spec.get("runtime") not in (None,"universal","standard") or self.universal and spec.get("runtime")=="standard":
+                raise OrderError("Incompatible execution route. No fallback")
             if self.universal and spec.get("kind") != "technical_project":
                 raise OrderError("Universal contract required. Legacy fallback disabled")
             if spec.get("runtime") == "universal" and not self.universal:

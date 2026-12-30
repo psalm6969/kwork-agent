@@ -21,6 +21,8 @@ class Project:
     listing_time: str | None = None
     published_at: str | None = None
     category: str | None = None
+    proposal_count: int | None = None
+    connect_cost: int | None = None
 
 
 @dataclass(frozen=True)

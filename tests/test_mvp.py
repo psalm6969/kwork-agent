@@ -84,6 +84,7 @@ def test_card_filter_and_routing(tmp_path, monkeypatch):
 
 def test_scan_analysis_cache_and_dry_run(tmp_path):
     db = Store(tmp_path / "db")
+    db.update(confirmed_fee_pct=20)
     adapter, model = Adapter(), Model()
     agency = Agency(db, [adapter], model)
 

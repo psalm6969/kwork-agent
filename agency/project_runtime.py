@@ -19,18 +19,29 @@ from contextvars import ContextVar
 WIDE = ContextVar("universal_project",default=False)
 
 
+BASE = (".py", ".md", ".html", ".css", ".js", ".json", ".txt", ".csv", ".sql", ".svg", ".jpg", ".jpeg", ".png")
+EXTRA = (".ts",".tsx",".jsx",".mjs",".cjs",".toml",".ini",".yaml",".yml",".xml",
+         ".sh",".rst",".scss",".tsv",".graphql",".vue",".rs",".go",".c",".h",".cpp")
+SPECIAL = ("Makefile","Dockerfile","LICENSE","README")
+NODE = (".js",".mjs",".cjs",".ts")
+
+
+class ExportError(GuestError):
+    """Recoverable structural error. Privacy and isolation errors remain fatal."""
+
+
 def safe(name):
     parts = name.split("/")
-    extra = WIDE.get() and (parts[-1] in {"Makefile","Dockerfile","LICENSE","README"} or
-        name.endswith((".ts",".tsx",".jsx",".mjs",".cjs",".toml",".ini",".yaml",".yml",".xml",
-                       ".sh",".rst",".scss",".tsv",".graphql",".vue",".rs",".go",".c",".h",".cpp")))
-    if (len(name) > 140 or len(parts) > 8 or not extra and not name.endswith(
-            (".py", ".md", ".html", ".css", ".js", ".json", ".txt", ".csv", ".sql", ".svg", ".jpg", ".jpeg", ".png"))
+    extra = WIDE.get() and (parts[-1] in SPECIAL or name.endswith(EXTRA))
+    if (len(name) > 140 or len(parts) > 8 or not extra and not name.endswith(BASE)
             or any(not re.fullmatch(r"[a-zA-Z0-9_А-Яа-яЁё][a-zA-Z0-9_А-Яа-яЁё .-]*", x) or x.endswith((".", " "))
                    or x.upper().split(".")[0].rstrip() in {"CON", "PRN", "AUX", "NUL", "COM0", "LPT0",
                        *(f"{prefix}{n}" for prefix in ("COM", "LPT") for n in range(1, 10))}
                    for x in parts)):
-        raise GuestError("Unsafe project path")
+        label = sha256(name.encode("utf8","replace")).hexdigest()[:16]
+        rule = ("length" if len(name)>140 else "depth" if len(parts)>8 else
+                "format" if not extra and not name.endswith(BASE) else "name")
+        raise ExportError(f"Unsafe project path id={label} rule={rule}. Rename deliverable or move temporary data to /tmp")
     return name
 
 
@@ -40,9 +51,39 @@ RASTER = (".png", ".jpg", ".jpeg")
 def file_bytes(name, text):
     if not name.endswith(RASTER):
         return text.encode()
-    data = base64.b64decode(text, validate=True)
-    if not data.startswith(b"\x89PNG\r\n\x1a\n" if name.endswith(".png") else b"\xff\xd8\xff"):
-        raise GuestError("Invalid raster")
+    try:
+        data = base64.b64decode(text, validate=True)
+        if name.endswith(".png"):
+            if not data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
+                raise ValueError
+            width,height = (int.from_bytes(data[i:i+4],"big") for i in (16,20))
+            if not 0 < width*height <= 16_000_000:
+                raise ValueError
+            offset, image = 8, bytearray()
+            while offset<len(data):
+                size=int.from_bytes(data[offset:offset+4],"big")
+                end=offset+8+size
+                chunk=data[offset+4:end]
+                if end+4>len(data) or zlib.crc32(chunk)!=int.from_bytes(data[end:end+4],"big"):
+                    raise ValueError
+                offset=end+4
+                if chunk[:4]==b"IDAT":
+                    image.extend(chunk[4:])
+                if chunk[:4]==b"IEND":
+                    if size or offset!=len(data):
+                        raise ValueError
+                    break
+            else:
+                raise ValueError
+            decoder=zlib.decompressobj()
+            if not decoder.decompress(image,64<<20) or not decoder.eof or decoder.unused_data:
+                raise ValueError
+        # shortcut: structural JPEG checks only. Require a sandbox decoder before image qualification.
+        elif not (data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9")
+                  and re.search(rb"\xff[\xc0-\xc3].{8,}?\xff\xda.{6,}",data,re.S)):
+            raise ValueError
+    except (ValueError,zlib.error):
+        raise ExportError(f"Invalid raster id={sha256(name.encode()).hexdigest()[:16]}. Re-export a valid image") from None
     return data
 
 
@@ -117,7 +158,9 @@ def source_text(name, text):
                     raise error
                 edits.append((item.lineno-1, item.col_offset, item.end_col_offset))
             # Only unambiguous, single-line Python identifiers. Never modify literal contents.
-            if isinstance(node, ast.Dict) and node.keys:
+            if isinstance(node, ast.ListComp):
+                first = node.elt
+            elif isinstance(node, ast.Dict) and node.keys:
                 first = node.keys[0]
             elif isinstance(node, ast.Subscript):
                 first = node.slice
@@ -127,7 +170,7 @@ def source_text(name, text):
                 continue
             if (isinstance(first, ast.Constant) and isinstance(first.value, str)
                     and first.value.isidentifier() and first.lineno == first.end_lineno
-                    and (isinstance(node, ast.Dict) or lines[first.lineno-1][first.col_offset:first.col_offset+1] == b"'")
+                    and (isinstance(node, (ast.Dict,ast.ListComp)) or lines[first.lineno-1][first.col_offset:first.col_offset+1] == b"'")
                     and lines[first.lineno-1][:first.col_offset].rstrip().endswith((b"{", b"["))):
                 edits.append((first.lineno-1, first.col_offset, first.end_col_offset))
         if not edits:
@@ -148,11 +191,13 @@ def source_text(name, text):
 
 
 def validate(tree):
-    if not 1 <= len(tree) <= (1024 if WIDE.get() else 80) or sum(len(t.encode()) for n,t in tree.items() if not n.endswith(RASTER)) > (4<<20 if WIDE.get() else 120000) or sum(len(t) for t in tree.values()) > (16<<20 if WIDE.get() else 4_000_000):
-        raise GuestError("Project size outside limits")
+    if not 1 <= len(tree) <= (1024 if WIDE.get() else 80):
+        raise ExportError("File count outside limits. Keep deliverables only")
+    if sum(len(t.encode()) for n,t in tree.items() if not n.endswith(RASTER)) > (4<<20 if WIDE.get() else 120000) or sum(len(t) for t in tree.values()) > (16<<20 if WIDE.get() else 4_000_000):
+        raise ExportError("Project size outside limits")
     names = {safe(n).lower() for n in tree}
     if len(names) != len(tree) or any(x.startswith(y + "/") for x in names for y in names):
-        raise GuestError("Path collision")
+        raise ExportError("Path collision")
     if any("\0" in t for t in tree.values()):
         raise GuestError("Invalid project text")
     return {name: source_text(name, text) for name, text in tree.items()}

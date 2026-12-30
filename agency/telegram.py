@@ -1,4 +1,5 @@
 """Owner-only Telegram transport. Startup does not enable external writes."""
+import asyncio
 from datetime import date
 from datetime import datetime, timedelta, timezone
 import json
@@ -11,7 +12,8 @@ from uuid import uuid4
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command, CommandObject
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, FSInputFile
+from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message, FSInputFile,
+                           KeyboardButton, ReplyKeyboardMarkup)
 
 from .store import day_start, now
 from .approvals import Actions, OPERATIONS
@@ -26,6 +28,13 @@ MENU = (
 OPERATOR = {key for _, key in MENU} | {"start", "logs", "set", "action", "request_action", "offer_review",
                                        "acquisition", "queues", "agent", "task", "why", "pause", "manual", "drain", "file",
                                        "modes", "connects", "live", "scout", "scout_settings", "scout_history"}
+QUICK_MENU = (
+    (("🔎 Поиск заказов", "scout"), ("📨 Отклики", "offers")),
+    (("📝 Черновики", "offer_review"), ("💳 Коннекты", "connects")),
+    (("📊 Статус", "dashboard"), ("⚙️ Настройки", "scout_settings")),
+    (("🛑 Стоп", "stop"), ("☰ Все разделы", "menu")),
+)
+RECEIPT_LABEL = "Отправка Kwork подтверждена"
 BOUNDS = {"min_budget": (500, 10_000_000), "daily_offers": (0, 30),
           "journal_retention_days": (1, 365), "max_active_orders": (1, 5), "scan_minutes": (5, 1440),
           "notify_minutes": (5, 1440), "max_ai_concurrency": (1, 16),
@@ -59,12 +68,21 @@ class Telegram:
         self.dispatcher.include_router(self.router)
         self.last_event = self.store.settings()["telegram_event_cursor"]
         self.last_notice = None
+        self.last_receipt_failure = None
+        self.notification_lock = asyncio.Lock()
         self.register()
 
     def keyboard(self):
         from .operator_panels import home
 
         return home()
+
+    @staticmethod
+    def quick_keyboard():
+        return ReplyKeyboardMarkup(
+            keyboard=[[KeyboardButton(text=label) for label, _ in row] for row in QUICK_MENU],
+            resize_keyboard=True, is_persistent=True,
+        )
 
     def register(self):
         commands = [key for _, key in MENU] + [
@@ -126,6 +144,14 @@ class Telegram:
         if not message.from_user or not owner_only(self.owner, message.from_user.id, message.chat.type):
             return
         value = (message.text or "").lower().strip()
+        if not self.sandbox_only:
+            shortcut = next((key for row in QUICK_MENU for label, key in row if label.lower() == value), None)
+            if shortcut == "menu":
+                await message.answer("Все разделы", reply_markup=self.keyboard())
+                return
+            if shortcut:
+                await self.run_command(message, shortcut, "")
+                return
         budget = re.search(r"минимальн\w*\s+бюджет\D*(\d+)", value)
         topic = re.search(r"ищи только (?:заказы по )?([\w .-]{2,40})$", value)
         if budget:
@@ -232,7 +258,7 @@ class Telegram:
             return
         if command == "start":
             self.store.event("Telegram: владелец подтверждён")
-            await message.answer("Kwork AI Agency", reply_markup=self.keyboard())
+            await message.answer("Kwork AI Agency", reply_markup=self.quick_keyboard())
             return
         if command == "auto":
             if not self.store.settings()["mvp_verified"] or self.agency.stopped():
@@ -267,6 +293,9 @@ class Telegram:
             await message.answer(self.status())
             return
         if command == "scan":
+            if self.agency.scout_stopped():
+                await message.answer("Scout остановлен или находится на паузе. Поиск не запускался.")
+                return
             await message.answer("Проверяю биржу.")
             mode = args.strip().lower()
             if mode and mode not in {"initial", "incremental"}:
@@ -351,6 +380,13 @@ class Telegram:
                 buttons = [(f"{n} дн.", f"ops:report:{n}") for n in (1, 7, 30)]
             elif command == "scout":
                 buttons = [("Настройки Scout", "go:scout_settings"), ("История отказов", "go:scout_history")]
+                if not self.operator_only:
+                    buttons.insert(0, ("Запустить поиск", "ops:scout_scan:now"))
+            elif command == "offers":
+                buttons = [(f"Отклик №{r['project_id']}", f"ops:sent_offer:{r['project_id']}") for r in self.store.query(
+                    "SELECT project_id FROM offers WHERE platform='kwork' AND status='sent' "
+                    "AND attempted_at IS NOT NULL ORDER BY changed_at DESC LIMIT 12")
+                    if re.fullmatch(r"\d{1,20}", r["project_id"])]
             elif command == "scout_settings":
                 from .portfolio_catalog import DIRECTIONS
 
@@ -408,7 +444,23 @@ class Telegram:
         from .dag import ROLES
 
         operation, _, key = value.partition(":")
-        if operation == "agent" and key in ROLES:
+        if operation in {"sent_offer", "sent_text"} and re.fullmatch(r"\d{1,20}", key) and not self.sandbox_only:
+            rows = self.store.query("""SELECT * FROM events WHERE label=? AND json_extract(info,'$.id')=?
+                                      ORDER BY id DESC LIMIT 1""", (RECEIPT_LABEL, key))
+            if not rows:
+                await message.answer("Подтверждённый отклик не найден.")
+                return
+            if operation == "sent_offer":
+                await message.answer(self.notification_text(rows[0]), reply_markup=self.notification_keyboard(rows[0]))
+            else:
+                body = json.loads(rows[0]["info"]).get("body")
+                if not body:
+                    await message.answer("Сохранённый текст отсутствует.")
+                    return
+                await message.answer(f"Отправленный текст · №{key}")
+                for start in range(0, len(body), 3500):
+                    await message.answer(body[start:start + 3500])
+        elif operation == "agent" and key in ROLES:
             await self.operator_screen(message, "agent", key)
         elif operation in {"role_on", "role_off"} and key in ROLES:
             self.store.control("role", key, operation == "role_off")
@@ -423,6 +475,8 @@ class Telegram:
         elif operation == "scout_mode" and key in {"initial", "incremental"}:
             self.store.update(scout_mode=key)
             await self.run_command(message, "scout_settings", "")
+        elif operation == "scout_scan" and key == "now" and not self.operator_only and not self.sandbox_only:
+            await self.run_command(message, "scan", "")
         elif operation == "scout_rubrics" and key in {"favorites", "all"}:
             self.store.update(scout_rubrics=key)
             await self.run_command(message, "scout_settings", "")
@@ -661,7 +715,10 @@ class Telegram:
 
     def status(self):
         settings = self.store.settings()
-        return f"Режим: {settings['mode']}. Пауза: {'да' if settings['paused'] else 'нет'}. " \
+        pending = self.store.query("SELECT count(*) AS n FROM tasks WHERE state='pending'")[0]["n"]
+        rows = self.store.query("SELECT status,count(*) AS n FROM orders GROUP BY status")
+        summary = ", ".join(f"{row['status']} × {row['n']}" for row in rows) or "нет"
+        return f"В очереди {pending}. Заказы по состоянию QA и передачи — {summary}. Режим: {settings['mode']}. Пауза: {'да' if settings['paused'] else 'нет'}. " \
                f"Экстренная остановка: {'да' if settings['halted'] else 'нет'}."
 
     def change(self, args):
@@ -693,6 +750,52 @@ class Telegram:
             self.store.update(**{key: topics})
             return f"{key} = {', '.join(topics) or 'все'}"
         return "Укажите допустимый ключ и значение. Пример /set min_budget 1000. Список доступен в /settings."
+
+    def order_status(self, row, tables):
+        from .orders import OrderError, read_brief_snapshot
+        from .intelligent import fingerprint_of
+        query, oid = self.store.query, row["id"]
+        task = query("""SELECT id,state,attempts FROM tasks WHERE kind='order'
+            AND json_extract(payload,'$.order_id')=? ORDER BY id DESC LIMIT 1""", (oid,))
+        current = task[0] if task else {}
+        stage = current.get("state", "—")
+        owner = f"task#{current['id']}" if stage == "running" else "—"
+        if "dag_tasks" in tables:
+            active = query("""SELECT role,latest_run FROM dag_tasks WHERE state='running'
+                AND instr(workflow,? || '/')=1""", (oid,))
+            if active:
+                owner = ", ".join(f"{a['role']}#{a['latest_run'][:8]}" for a in active)
+        transfer = "—"
+        if "external_actions" in tables:
+            actions = query("""SELECT state FROM external_actions WHERE kind='delivery'
+                AND json_extract(payload,'$.order_id')=? ORDER BY state='unknown' DESC,changed_at DESC LIMIT 1""",(oid,))
+            if actions:
+                transfer = actions[0]["state"]
+        revision, budget, qa = "?", "—", "не подтверждено"
+        try:
+            home = self.orders.workspace(oid)
+            _, spec, hashes = read_brief_snapshot(self.orders.confined(home/"task.md",home),
+                                                  self.orders.confined(home/"requirements.json",home))
+            revision = fingerprint_of(hashes)
+            limits = spec.get("execution_budget") or {}
+            calls = query("SELECT count(*) n FROM order_spend WHERE order_id=? AND revision=?",
+                          (oid,revision))[0]["n"] if "order_spend" in tables else "?"
+            budget = f"{calls}/{limits.get('calls','—')} выз. · {limits.get('tokens','—')} ток."
+            if stage != "running":
+                qa = self.orders.verified_delivery(oid).checksum[:12]
+        except (OrderError, OSError, ValueError, AttributeError, TypeError):
+            pass
+        last = query("SELECT digest FROM checked_versions WHERE order_id=? AND expires>? ORDER BY id DESC LIMIT 1",
+                     (oid,now())) if "checked_versions" in tables else []
+        step = ("сверить историю без повтора" if transfer in {"unknown","executing"} else
+                "наблюдать" if stage == "running" else "проверить полномочия и ревизию" if qa != "не подтверждено"
+                else "проверить вход и QA")
+        due = row["deadline"] or "—"
+        if not re.fullmatch(r"[0-9T:Z +.\-]+",due):
+            due = "—"
+        return (f"{oid} · rev {revision[:10]} · {row['status']} · {stage} ×{current.get('attempts',0)} · {owner}\n"
+                f"Срок {due} · бюджет {budget}\nQA {qa} · архив {last[0]['digest'][:12] if last else '—'}"
+                f" · передача {transfer} · {step}")
 
     def panel(self, command, args=""):
         store = self.store
@@ -764,6 +867,16 @@ class Telegram:
         if command == "offers":
             return lines(query("SELECT * FROM offers WHERE status='sent' ORDER BY changed_at DESC LIMIT 12"),
                          lambda r: f"{r['project_id']} · {r['status']} · {r['price']} ₽ · {r['days']} дн.\n{r['title']}")
+        if command == "orders" and store is self.store:
+            from .assessment import resources
+            quota = resources(self.agency)["headroom_pct"].get("primary")
+            tables = {r["name"] for r in query("SELECT name FROM sqlite_master WHERE type='table'")}
+            rows = query("""SELECT id,status,deadline FROM orders
+                WHERE status NOT IN ('closed','delivered','accepted','cancelled','canceled')
+                ORDER BY updated_at DESC LIMIT 10""")
+            head = self.status() + (" STOP." if self.agency.stopped() else "")
+            head += " Квота " + (f"{quota}%" if quota is not None else "неизвестна")
+            return (head + "\n" + lines(rows, lambda r:self.order_status(r,tables),"Локальных заказов нет."))[:3700]
         if command == "orders":
             result = lines(query("SELECT * FROM orders WHERE status NOT IN ('closed','delivered','accepted','cancelled','canceled') "
                                  "ORDER BY updated_at DESC LIMIT 10"),
@@ -856,40 +969,103 @@ class Telegram:
                 "/sandbox · /offer_review · /offer_decide · /tasks · /approvals · /request_action")
 
     async def notifications(self):
-        import asyncio
-        from .privacy import mask
+        async with self.notification_lock:
+            await self._notifications()
 
-        if self.last_notice is not None and time.monotonic() - self.last_notice < self.store.settings()["notify_minutes"] * 60:
-            return
+    async def _notifications(self):
+        # Confirmed sales receipts are more urgent than general operational logs.
+        # Keep their delivery state separate from the sequential journal cursor.
         with self.store.connection(immediate=True) as db:
             settings = self.store._settings(db)
             cursor = settings["telegram_event_cursor"]
             if cursor is None:
                 cursor = db.execute("SELECT coalesce(max(id),0) FROM events").fetchone()[0]
                 db.execute("UPDATE settings SET value=? WHERE key='telegram_event_cursor'", (json.dumps(cursor),))
+            receipts = db.execute("""SELECT e.* FROM events e LEFT JOIN telegram_deliveries d ON d.event_id=e.id
+                WHERE e.label=? AND (d.state IS NULL OR d.state!='delivered')
+                ORDER BY e.id LIMIT 12""", (RECEIPT_LABEL,)).fetchall()
             rows = db.execute("SELECT * FROM events WHERE id>? ORDER BY id LIMIT 12", (cursor,)).fetchall()
-            stamp = now()
-            db.executemany("""INSERT INTO telegram_deliveries VALUES(?,'pending',1,?,'')
-                ON CONFLICT(event_id) DO UPDATE SET state='pending', attempts=attempts+1,updated_at=excluded.updated_at""",
-                           ((row["id"], stamp) for row in rows))
-        if not rows:
+        if self.last_receipt_failure is None or time.monotonic() - self.last_receipt_failure >= 60:
+            for row in receipts:
+                if not await self._deliver_notification(row):
+                    self.last_receipt_failure = time.monotonic()
+                    return
+                self.last_receipt_failure = None
+        if self.last_notice is not None and time.monotonic() - self.last_notice < settings["notify_minutes"] * 60:
             return
-        relevant = [row for row in rows if row["label"] != "Поиск проектов"]
-        if relevant:
-            try:
-                body = lines(relevant, lambda r: f"{mask(r['label'])} · {mask(r['info'])[:240]}")
-                await self.bot.send_message(self.owner, body)
-            except (TelegramAPIError, OSError, asyncio.TimeoutError) as exc:
-                self.store.write("""UPDATE telegram_deliveries SET state='pending',error=?,updated_at=?
-                                  WHERE event_id>? AND event_id<=?""", (type(exc).__name__, now(), cursor, rows[-1]["id"]))
+        for row in rows:
+            if row["label"] == RECEIPT_LABEL:
+                if not self.store.query("SELECT 1 FROM telegram_deliveries WHERE event_id=? AND state='delivered'", (row["id"],)):
+                    return
+            elif not await self._deliver_notification(row):
                 self.last_notice = time.monotonic()
                 return
-            self.last_notice = time.monotonic()
+            self.store.write("UPDATE settings SET value=? WHERE key='telegram_event_cursor'", (json.dumps(row["id"]),))
+            self.last_event = row["id"]
+
+    async def _deliver_notification(self, row):
         with self.store.connection(immediate=True) as db:
-            db.execute("UPDATE telegram_deliveries SET state='delivered',updated_at=?,error='' WHERE event_id>? AND event_id<=?",
-                       (now(), cursor, rows[-1]["id"]))
-            db.execute("UPDATE settings SET value=? WHERE key='telegram_event_cursor'", (json.dumps(rows[-1]["id"]),))
-        self.last_event = rows[-1]["id"]
+            delivered = db.execute("SELECT state FROM telegram_deliveries WHERE event_id=?", (row["id"],)).fetchone()
+            if delivered and delivered["state"] == "delivered":
+                return True
+            db.execute("""INSERT INTO telegram_deliveries VALUES(?,'pending',1,?,'')
+                    ON CONFLICT(event_id) DO UPDATE SET state='pending', attempts=attempts+1,updated_at=excluded.updated_at""",
+                       (row["id"], now()))
+        try:
+            # The dedicated confirmed receipt replaces the redundant generic sales log.
+            duplicate = row["label"] == "Состояние отклика" and re.match(r"kwork/\d+: sent\.", row["info"])
+            if row["label"] not in {"Поиск проектов", "Telegram: владелец подтверждён",
+                                    "Telegram: команда владельца выполнена"} and not duplicate:
+                markup = self.notification_keyboard(row)
+                await self.bot.send_message(self.owner, self.notification_text(row), **(
+                    {"reply_markup": markup} if markup else {}))
+                if row["label"] != RECEIPT_LABEL:
+                    self.last_notice = time.monotonic()
+        except (TelegramAPIError, OSError, asyncio.TimeoutError) as exc:
+            self.store.write("""UPDATE telegram_deliveries SET state='pending',error=?,updated_at=?
+                              WHERE event_id=?""", (type(exc).__name__, now(), row["id"]))
+            return False
+        self.store.write("UPDATE telegram_deliveries SET state='delivered',updated_at=?,error='' WHERE event_id=?",
+                         (now(), row["id"]))
+        return True
+
+    @staticmethod
+    def notification_keyboard(row):
+        if row["label"] != RECEIPT_LABEL:
+            return None
+        try:
+            key = str(json.loads(row["info"])["id"])
+        except (ValueError, TypeError, KeyError):
+            return None
+        if not re.fullmatch(r"\d{1,20}", key):
+            return None
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Посмотреть отклик", url=f"https://kwork.ru/projects/{key}/view")],
+            [InlineKeyboardButton(text="Посмотреть отправленный текст", callback_data=f"ops:sent_text:{key}")],
+        ])
+
+    @staticmethod
+    def notification_text(row):
+        from .privacy import mask
+
+        label = row["label"]
+        if label in {"Найден кандидат Kwork", "Отправка Kwork подтверждена"}:
+            try:
+                payload = json.loads(row["info"])
+                val = lambda key: "unknown" if payload.get(key) is None else mask(str(payload[key]))
+                if label == "Найден кандидат Kwork":
+                    return (f"Найден кандидат (требуется оценка)\n{val('title')}\n{val('url')}\n"
+                            f"Бюджет: {val('budget')} ₽ · осталось: {val('remaining')}\n"
+                            f"Предложений: {val('proposals')} · стоимость отклика: {val('connect_cost')}")
+                title = val("project_title" if payload.get("project_title") else "title")
+                debit = (f"−{val('observed_debit')}" if payload.get("observed_debit") is not None
+                         else f"−{val('booked')} (учёт)" if payload.get("booked") is not None else "неизвестно")
+                balance = f" · остаток по учёту: {val('wallet_remaining')}" if payload.get("wallet_remaining") is not None else ""
+                return (f"✅ Отклик отправлен · №{val('id')}\n{title[:180]}\n"
+                        f"{val('price')} ₽ · срок: {val('days')} дн.\nКоннекты: {debit}{balance}")
+            except (ValueError, TypeError, KeyError):
+                return f"{label}: данные уведомления требуют проверки."
+        return f"{mask(label)} · {mask(row['info'])[:240]}"
 
     async def notification_loop(self):
         import asyncio
@@ -902,13 +1078,14 @@ class Telegram:
         try:
             await self.bot.get_me()
             if self.operator_only:
-                print("Telegram operator polling ready", flush=True)
+                await self.bot.send_message(self.owner, "Kwork AI Agency · меню управления", reply_markup=self.quick_keyboard())
+                print("Telegram operator polling ready; menu delivered", flush=True)
             elif self.sandbox_only:
                 await self.bot.send_message(self.owner, "Sandbox готов. Используйте /sandbox list.")
             else:
-                await self.bot.send_message(self.owner, "Kwork AI Agency готово. " + self.status(), reply_markup=self.keyboard())
+                await self.bot.send_message(self.owner, "Kwork AI Agency готово.", reply_markup=self.quick_keyboard())
             import asyncio
-            notices = asyncio.create_task(self.notification_loop()) if self.operator_only else None
+            notices = asyncio.create_task(self.notification_loop()) if not self.sandbox_only else None
             try:
                 await self.dispatcher.start_polling(self.bot, handle_signals=False, close_bot_session=False,
                                                     allowed_updates=self.dispatcher.resolve_used_update_types())

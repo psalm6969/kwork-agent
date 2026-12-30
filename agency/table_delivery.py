@@ -51,6 +51,56 @@ def render(document, fmt):
     return data,{"CSV":list(csv.reader(StringIO(data.decode("utf-8-sig"))))}
 
 
+def reconcile_formula(brief, sources, sheets):
+    """Recompute explicit per-row binary expressions against complete CSV inputs."""
+    from collections import Counter
+    from decimal import Decimal
+    import operator
+    formula = re.findall(r"\b(\w+)\s*=\s*(\w+)\s*([+*/-])\s*(\w+)\b", brief)
+    if not formula:
+        if len(sources)==1 and len(sheets)==1:
+            name,text=next(iter(sources.items()))
+            if name.lower().endswith(".csv"):
+                src=list(csv.reader(StringIO(text),strict=True))
+                result=next(iter(sheets.values()))
+                if src and result and src[0]==result[0]:
+                    if (len(set(src[0]))!=len(src[0]) or any(len(row)!=len(src[0]) for row in src)
+                            or Counter(map(tuple,src[1:]))!=Counter(tuple(map(str,row)) for row in result[1:])):
+                        raise GuestError("Source values or row multiplicity differ")
+        return
+    if len(formula)!=1 or len(sources)!=1 or len(sheets)!=1:
+        raise GuestError("Unsupported formula scope")
+    target,left,symbol,right=formula[0]
+    name,text=next(iter(sources.items()))
+    if not name.lower().endswith(".csv"):
+        raise GuestError("Need verifiable source for formula")
+    source=csv.DictReader(StringIO(text))
+    header,*rows=next(iter(sheets.values()))
+    fields=source.fieldnames or []
+    if (len(set(fields))!=len(fields) or not {left,right}<=set(fields) or target not in header
+            or len(set(header))!=len(header) or not set(header)-{target} or not set(header)-{target}<=set(fields)):
+        raise GuestError("Unverified formula columns")
+    def number(v):
+        n=Decimal(str(v))
+        if not n.is_finite():
+            raise GuestError("Nonfinite numeric value")
+        return n
+    try:
+        expected=Counter()
+        actual=Counter()
+        for row in source:
+            value={"+":operator.add,"-":operator.sub,"*":operator.mul,"/":operator.truediv}[symbol](number(row[left]),number(row[right]))
+            expected[tuple(value if k==target else row[k] for k in header)]+=1
+        for row in rows:
+            if len(row)!=len(header):
+                raise GuestError("Wrong row width")
+            actual[tuple(number(v) if k==target else str(v) for k,v in zip(header,row))]+=1
+    except (ArithmeticError,ValueError,TypeError,KeyError) as exc:
+        raise GuestError("Invalid source or result types") from exc
+    if expected!=actual:
+        raise GuestError("Row multiplicity or computed values differ from original")
+
+
 def verify_rows(sheets, proofs, archive, target, brief):
     primary = next(iter(sheets.values()))
     for name, values in sheets.items():
@@ -118,6 +168,7 @@ async def deliver(worker, oid, directory, brief, spec, hashes, inputs, report, g
     from .universal import develop, guarded
     from .project_flow import sha
     orders, db = worker.orders, worker.store
+    policy_digest = orders.policy_digest(oid)
     fmt = spec["deliverable"]
     tree, captured = {}, {}
     for name in spec["attachments"]:
@@ -130,8 +181,9 @@ async def deliver(worker, oid, directory, brief, spec, hashes, inputs, report, g
             tree[name+".json"] = json.dumps(workbook_values(item),default=str,ensure_ascii=False)
         else:
             tree[name] = item.data.decode("utf-8-sig")
+    original = tree.copy()
     source_samples = {name:{"sample":text[:3000],"characters":len(text)} for name,text in tree.items()}
-    version = fingerprint_of(["tables-v2", hashes,captured,worker.project_runtime.image,worker.public_research,
+    version = fingerprint_of(["tables-v4", policy_digest, hashes,captured,worker.project_runtime.image,worker.public_research,
                               date.today().isoformat() if spec.get("research") else None])
     key = oid+"/universal/"+version
     archive = SourceArchive(db,key) if spec.get("research") else None
@@ -174,7 +226,8 @@ async def deliver(worker, oid, directory, brief, spec, hashes, inputs, report, g
                 if not verdict["passed"] or verdict["defects"]:
                     raise GuestError(str(verdict["defects"])[:800] or "QA failed")
                 checks.append(verdict)
-        except (GuestError,ValueError,KeyError,TypeError,IndexError,AttributeError) as exc:
+            reconcile_formula(brief,original,sheets)
+        except (GuestError,csv.Error,ValueError,KeyError,TypeError,IndexError,AttributeError) as exc:
             error = str(exc)[:800]
             db.event("Universal QA rejected",f"{oid} attempt {turn}: {error}")
             if last and last["failure"]==error:
@@ -188,7 +241,7 @@ async def deliver(worker, oid, directory, brief, spec, hashes, inputs, report, g
             raise OrderError("Artifact changed")
         guard()
         orders.certify(oid,report,{**hashes,"input_snapshot":True,"inputs":captured,"execution":version,
-            "file":output.name,"sha256":sha(data),"status":"qa_passed","criteria":policy,
+            "policy_digest":policy_digest,"file":output.name,"sha256":sha(data),"status":"qa_passed","criteria":policy,
             "qa":checks,"evidence":evidence,"attempt":turn,"executor":"universal"})
         db.write("INSERT OR REPLACE INTO files VALUES(?,?,?)",(oid,output.name,"qa_passed"))
         return orders.result(oid,"qa_passed",output,report,"Independent table checks passed")

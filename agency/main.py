@@ -119,9 +119,16 @@ async def _scheduler(agency,telegram):
         agency.store.event("Локальный планировщик остановлен")
 
 
+def check_trial(store):
+    if store.query("SELECT 1 FROM sqlite_master WHERE name='step_trials'") and store.query(
+            "SELECT 1 FROM step_trials WHERE phase NOT IN ('done','cancelled')"):
+        raise RuntimeError("Идёт пошаговое испытание. Общий планировщик отключён.")
+
+
 async def run_worker(agency, executor, local, codex_enabled):
     if agency.stopped() or agency.store.settings()["halted"]:
         raise RuntimeError("Остановка сохранена. Снимите её командой resume.")
+    check_trial(agency.store)
     agency.store.recover()
     if agency.intelligent and not local:
         from .project_container import ContainerProject, IMAGE, image_ready
@@ -239,6 +246,7 @@ async def execute(args, store):
         print(json.dumps({"model": result.model, "usage": result.usage, "schema_verified": True}))
     elif args.command == "run":
         with single_worker():
+            check_trial(store)
             if args.local:
                 await run_worker(agency, orders, args.local, enabled)
             else:
@@ -402,6 +410,7 @@ def main():
                 store.event("Разовая проверка чтения Kwork", json.dumps(result, ensure_ascii=False))
             elif args.command == "market-execute":
                 with single_worker():
+                    check_trial(store)
                     outcome = asyncio.run(bridge.execute_approved(args.action_id, acceptance=acceptance))
                 result = asdict(outcome)
             elif args.command == "market-import":

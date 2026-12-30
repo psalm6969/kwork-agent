@@ -10,7 +10,7 @@ from .materials import publish
 from .orders import OrderError, digest, overdue
 from .platform import drain_thread
 from .privacy import has_credentials
-from . import project_qa, web_qa
+from . import project_qa, web_qa, project_effects
 from .project_runtime import RASTER
 from .project_container import run_checked
 from .project_runtime import ProjectPython, edit, pack, unpack
@@ -69,6 +69,7 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
                     type(runtime) is ContainerProject and runtime.wsl and runtime.image == IMAGE)):
             raise OrderError("Technical projects require isolated execution and independent QA")
     # Acceptance vectors belong to the trusted caller, never to the incoming ZIP or model.
+    policy_digest = orders.policy_digest(oid)
     checks = worker.project_checks.get(oid)
     if (checks and len(checks) > 32) or has_credentials(brief):
         raise OrderError("Independent checks and a public brief are required")
@@ -89,6 +90,9 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
         if (stop.exists() or settings["halted"] or settings["paused"] or overdue(spec)
                 or (not db.simulation and settings["mode"] != worker.allowed_mode)):
             raise OrderError("Project paused or expired")
+        if spec.get("scope_sha256") and db.query(
+                "SELECT 1 FROM orders WHERE id=? AND status IN ('revision_required','superseded')",(oid,)):
+            raise OrderError("Order changed during execution")
         inputs.verify(compare_original_bytes=True)
 
     async def quota_guard():
@@ -96,24 +100,77 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
         if worker.model is None:
             raise OrderError("Model disabled in offline replay")
         if isinstance(worker.model, Codex):
-            from .codex import official_limit
+            from .codex import require_subscription
             if getattr(worker.model.journal, "store", None) is not db:
                 raise OrderError("Project requires an isolated run journal")
             quota = await worker.model.quota()
-            if quota.get("read_error"):
-                from .codex import QuotaReadError
-                raise QuotaReadError(quota.get("status","unavailable"))
-            blocked, reset = official_limit(quota)
-            if (blocked or not quota.get("quota") or quota.get("limit_reached") is not False
-                    or db.settings()["ai_paused_until"] > now()):
-                raise CodexLimitError("Квота подписки недоступна", retry_at=reset, launched=False)
+            require_subscription(quota)
+            if db.settings()["ai_paused_until"] > now():
+                raise CodexLimitError("Local pause", launched=False)
         guard()
 
+    project_qa.prerequisites(brief,spec)
+    if spec.get("scope_sha256"):
+        scope = db.query("""SELECT s.snapshot FROM market_order_revisions r JOIN market_scope s
+            ON s.platform=r.platform AND s.remote_id=r.remote_id AND s.revision=r.revision
+            WHERE r.local_order=? AND r.revision=?""",(oid,spec.get("revision")))
+        if len(scope)!=1 or sha(scope[0]["snapshot"].encode())!=spec["scope_sha256"]:
+            raise OrderError("Order conversation changed")
+        snapshot=json.loads(scope[0]["snapshot"])
+        if snapshot["scope"]!=brief:
+            raise OrderError("Brief differs from order")
+        incoming=snapshot["incoming"]
+        if incoming:
+            if checks or spec.get("verification"):
+                raise OrderError("Rebuild independent checks for the amended order")
+            async def resolve(_):
+                await quota_guard()
+                return await worker.routes.negotiate(brief,incoming)
+            async def confirm(ctx):
+                await quota_guard()
+                return await worker.routes.confirm_terms(dict(original=brief,history=incoming,
+                    proposal=snapshot["original"],review=ctx["resolve"],revision=spec["revision"],
+                    task="Only explicit buyer corrections within agreed price and deadline. Block ambiguities."))
+            terms = await worker.dag.execute(f"{oid}/terms/{spec['scope_sha256']}",[
+                Node("resolve","Negotiator",resolve,context=spec["scope_sha256"]),
+                Node("confirm","Negotiator",confirm,("resolve",),context=spec["scope_sha256"])])
+            review,decision=terms["resolve"],terms["confirm"]
+            if (review["questions"] or review["proposed_changes"] or not decision["ready"]
+                    or decision["blockers"] or review["requirements_changed"] and not review["confirmed_terms"]):
+                raise OrderError("Clarify buyer changes, price or deadline before execution")
+            brief += "\nBuyer messages in chronological order. Only confirmed amendments replace conflicting earlier terms.\n"
+            brief += json.dumps(incoming,ensure_ascii=False)
+            brief += "\nConfirmed amendments (verify against buyer messages): " + json.dumps(review["confirmed_terms"],ensure_ascii=False)
+            if has_credentials(brief):
+                raise OrderError("Conversation requires private review")
+            inputs.verify(compare_original_bytes=True)
     if universal and spec.get("deliverable"):
         from .table_delivery import deliver
         guard()
         return await deliver(worker,oid,directory,brief,spec,hashes,inputs,report,guard,quota_guard)
 
+    product = None if web else project_qa.product_contract(brief,spec,universal=universal)
+    protocol = spec.get("verification", {})
+    if product:
+        if "client" in product["effects"] and not protocol and universal and not checks:
+            async def observations(_):
+                await quota_guard()
+                return await worker.ask("simple", project_effects.PLAN_PROMPT,
+                    dict(brief=brief,effects=product["effects"]),project_effects.PLAN)
+            observed = await worker.dag.execute(oid+"/protocol/"+fingerprint_of([hashes,brief,product,"v1"]),
+                [Node("observe","QA",observations,context=product)])
+            protocol = project_effects.compile_protocol(observed["observe"],brief)
+        project_effects.verify_protocol(product, protocol, runtime)
+        if "client" in protocol and not db.simulation:
+            raise OrderError("HTTP observation requires simulation")
+        product["verification"] = protocol
+        instruction += "\nProduct contract: " + json.dumps(product,ensure_ascii=False)
+        if product["level"]=="demo":
+            instruction += " Explicitly label the requested simulation. No claims of real effects."
+        else:
+            instruction += " Implement production logic. Replace only external transport in tests. State blockers in limitations."
+        if product["instructions"]:
+            instruction += " Supply README.md with the exact standalone launch command."
     if web:
         from .project_container import ContainerProject, IMAGE
         if type(runtime) is not ContainerProject or runtime.image != IMAGE or not runtime.wsl or checks:
@@ -134,7 +191,7 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
     elif universal and (spec.get("greenfield") is True or
                         not spec.get("source") and not (directory/"input/project.zip").exists()):
         from .project_runtime import safe
-        entry = re.search(r"\b(?:python3?|node)\s+([\w./-]+\.(?:py|js))\b", brief)
+        entry = re.search(r"\b(?:python3?|node)\s+([\w./-]+\.(?:py|[mc]?js|ts))\b", brief)
         original = {safe(entry[1]): ""} if entry else {}
         tree = {}
         contract = project_qa.derive(brief, original, node=True)
@@ -149,7 +206,9 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
         contract = project_qa.derive(brief, original, node=universal)
     if runtime is None:
         runtime = worker.project_runtime = await drain_thread(lambda: ProjectPython(fuel=18_000_000_000))
-    version = fingerprint_of(["project-v1", hashes, captured if web or universal else archive.checksum, runtime.tools, instruction])
+    if product:
+        contract["product"] = product
+    version = fingerprint_of(["project-v7", policy_digest, hashes, captured if web or universal else archive.checksum, runtime.tools, instruction])
     if universal:
         version = fingerprint_of(["universal-v3", version, worker.public_topics.get(oid),worker.public_research])
     async def plan(_):
@@ -168,6 +227,12 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
                                 "derived": contract}, project_qa.PLAN)
 
     criteria = []
+    if "client" in protocol and not checks:
+        from .project_runtime import NODE
+        entry=contract["entry"]
+        if not entry or not universal:
+            raise OrderError("Clarify executable for offline client")
+        checks=[(["node" if entry.endswith(NODE) else "python",entry],uuid4().hex[:12],"$response.id") for _ in range(2)]
     if not checks:
         guard()
         revision = "oracle-v1" if universal and not web else "criteria-v2"
@@ -189,6 +254,8 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
         criteria = [c["criterion"] for c in review["criteria"]["cases"]]
     else:
         checks = project_qa.with_examples(checks, contract)
+        label = "Trusted vector " if worker.project_checks.get(oid) else "Generated HTTP observation "
+        criteria = [label + str(i) for i in range(len(checks))]
     for probe in contract["boundary"]:
         if probe not in checks:
             checks.append(probe)
@@ -228,21 +295,54 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
             if name in original and distribution.get(name) != original[name]:
                 return {"passed": False, "error": "Protected source changed"}
         if web:
+            if any(not distribution.get(n,"").strip() for n in spec.get("required_files",[])):
+                return {"passed":False,"error":"Missing required asset"}
             from .universal import guarded
             return await guarded(web_qa.review(worker,runtime,distribution,checks,guard,quota_guard,brief,directory,sha(data)),guard)
+        try:
+            launch = project_effects.launch(product,distribution,checks,contract["entry"])
+        except OrderError as error:
+            return {"passed":False,"error":str(error)}
         results = []
         for argv, stdin, expected in checks:
             guard()
-            run = await run_checked(runtime,distribution,argv,stdin,guard)
+            if protocol:
+                if launch != argv[:2]:
+                    return {"passed":False,"error":"ENTRY: effect probe must use documented entry point"}
+                try:
+                    output = await project_effects.observe(runtime,distribution,argv,stdin,protocol,guard)
+                    if "client" in protocol:
+                        if expected != "$response.id" or contract["json_keys"]:
+                            return {"passed":False,"error":"RESPONSE: unsupported output contract"}
+                        failures = [400,503]
+                        if re.search(r"(?i)disconnect|обрыв",brief):
+                            failures.append("disconnect")
+                        if re.search(r"(?i)timeout|таймаут",brief):
+                            failures.append("timeout")
+                        for index in range(1,len(protocol["client"].get("steps",[{}]))+1):
+                            for failure in failures:
+                                await project_effects.observe(runtime,distribution,argv,stdin,protocol,guard,
+                                                              failure=failure,index=index)
+                        results.append(True)
+                        continue
+                    from .project_runtime import Run
+                    run = Run(0,output,"")
+                except (OrderError, ValueError) as exc:
+                    return {"passed":False,"error":str(exc)[:180]}
+            else:
+                run = await run_checked(runtime,distribution,argv,stdin,guard)
             applies = project_qa.applies(contract, argv)
             results.append(check_result(run, expected) and (
                 not applies or project_qa.matches_schema(contract["json_keys"], expected)))
-        return {"passed": all(results), "checks": results, "artifact": sha(data)}
+        return {"passed": bool(results) and all(results), "checks": results, "artifact": sha(data),
+                "level":product["level"],"observed":product["effects"],"required":product["required"],
+                "launch":launch,"revision":version}
 
     feedback = {}
+    previous = None
     for turn in (1, 2):
         guard()
-        payload = {"files": tree, "previous": feedback, "revision": version}
+        payload = {"product": product, "files": tree, "previous": feedback, "revision": version}
         if web:
             payload["files"] = {n:("[image]" if n.endswith(RASTER) else t) for n,t in tree.items()}
             payload["selectors"] = sorted({s["selector"] for c in checks for s in c["steps"] if s["selector"]})
@@ -253,6 +353,9 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
         ]))["edit"]
         guard()
         try:
+            if (not product or product["level"]!="demo") and re.search(
+                    r"(?i)missing required|demo only|not implemented|только демо|не реализован",proposal["limitations"]):
+                raise GuestError("Unresolved product limitation. Complete the implementation and verify it")
             candidate = edit(tree, proposal["edits"])
             commands = proposal["commands"]
             if not 1 <= len(commands) <= (16 if universal else 3) or any(not isinstance(c["argv"], list) or
@@ -264,6 +367,10 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
                 from .discovery import evidence_workbook
                 workbook = evidence_workbook(proposal["evidence"])
             data = pack(candidate,evidence=workbook)
+            attempt_key = fingerprint_of([sha(data),commands])
+            if attempt_key == previous:
+                break
+            previous = attempt_key
             result = await worker.dag.execute(key + "/validation/" + uuid4().hex, [
                 Node("commands", "Developer", execute, context={"archive": sha(data)}),
                 Node("acceptance", "QA", qa, ("commands",), context={"brief": brief, "policy": fingerprint_of(checks)}),
@@ -283,8 +390,10 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
         if digest(output) != verdict["artifact"]:
             raise OrderError("Distribution changed")
         guard()
-        orders.certify(oid, report, {**hashes, "input_snapshot": True, "inputs": captured,
-            "execution": version, "file": output.name, "status": "qa_passed", "sha256": sha(data),
+        if orders.policy_digest(oid)!=policy_digest:
+            raise OrderError("Policy changed during validation")
+        orders.certify(oid, report, {**hashes,"policy_digest":policy_digest, "input_snapshot": True, "inputs": captured,
+            "execution": version, "product_policy": 2, "file": output.name, "status": "qa_passed", "sha256": sha(data),
             "qa_policy": fingerprint_of([checks,contract]), "criteria": criteria, "derived": contract,
             "qa": verdict, "attempt": turn,
             "summary": proposal["summary"], "limitations": proposal["limitations"], "tests": result["commands"]})

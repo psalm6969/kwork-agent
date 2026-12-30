@@ -52,8 +52,7 @@ class CodexResult:
 
 def authorize(model, effort):
     permitted = {"gpt-6-luna": ("low", "medium"),
-                 "gpt-6.2-sol": ("low", "medium", "high"),
-                 "gpt-6.3-astra": ("medium", "high")}
+                 "gpt-6.2-sol": ("low", "medium", "high")}
     if effort not in permitted.get(model, ()):
         raise CodexError("Model or effort outside deployment policy")
     return model, effort
@@ -164,6 +163,39 @@ def official_limit(quota):
     return hit, reset
 
 
+def record_turn(total, usage):
+    """CLI completion events describe individual turns, unlike app-server cumulative totals."""
+    if not isinstance(usage,dict):
+        usage={}
+    for name in ("input_tokens","output_tokens","cached_input_tokens","reasoning_output_tokens"):
+        n=usage.get(name)
+        if type(n) is int and n>=0:
+            total[name]=total.get(name,0)+n
+        elif name in ("input_tokens","output_tokens") or name in usage:
+            total["incomplete"]=True
+
+
+def require_subscription(snapshot, *, reserve=0):
+    # Keep the legacy argument compatible. Defer only on official exhaustion or unconfirmed data.
+    windows = snapshot.get("quota") or {}
+    primary = windows.get("primary")
+    if snapshot.get("read_error"):
+        raise QuotaReadError(snapshot.get("status","unavailable"))
+    if not snapshot:
+        raise QuotaReadError("Empty subscription snapshot")
+    if snapshot.get("limit_reached") is True:
+        raise CodexLimitError("Официальный лимит Codex исчерпан", retry_at=official_limit(snapshot)[1], launched=False)
+    if not primary or snapshot.get("limit_reached") is not False or any(
+            type(w.get("used_percent")) not in (int,float) or not 0 <= w["used_percent"] <= 100
+            or (w.get("resets_at") or float("inf")) <= time.time() for w in windows.values()):
+        raise QuotaReadError("unavailable")
+    if snapshot.get("subscription_only") is not True:
+        raise CodexLimitError("Subscription-only usage not verified", launched=False)
+    blocked, reset = official_limit(snapshot)
+    if blocked:
+        raise CodexLimitError("Официальный лимит Codex исчерпан", retry_at=reset, launched=False)
+
+
 class Codex:
     def __init__(self, skills_root, timeout=120, *, use_full_quota=False, concurrency=3, journal=None,
                  slot_dir=None, daily_limit=None, trial_primary_reserve=True):
@@ -189,8 +221,7 @@ class Codex:
         self.journal = journal
         self._official_pause = 0
 
-    @staticmethod
-    async def _invoke(args, *, cwd, timeout, prompt=None):
+    async def _invoke(self, args, *, cwd, timeout, prompt=None):
         try:
             process = await asyncio.create_subprocess_exec(
                 *command(), *args, cwd=cwd, env=environment(),
@@ -217,11 +248,19 @@ class Codex:
                     event = json.loads(raw)
                 except (ValueError, UnicodeError):
                     continue
+                if event.get("method") in ("account/updated","account/rateLimits/updated"):
+                    self.notification(event)
+                    if event["method"]=="account/rateLimits/updated":
+                        from .codex_probe import limits
+                        require_subscription(limits(event.get("params",{}).get("rateLimits",{})))
+                    elif event.get("params",{}).get("authMode")!="chatgpt":
+                        raise CodexError("Account changed during inference")
                 routing_event(event, _ROUTE.get())
                 if trace and event.get("type") == "thread.started" and isinstance(event.get("thread_id"), str):
                     trace(thread_id=event["thread_id"])
                 elif trace and event.get("type") == "turn.completed":
-                    trace(usage=json.dumps(event.get("usage", {})))
+                    record_turn(_ROUTE.get(),event.get("usage"))
+                    trace(usage=json.dumps(_ROUTE.get()))
             return bytes(output)
 
         try:
@@ -439,16 +478,9 @@ class Codex:
             root = Path(scratch)
             if not await self.check_login():
                 raise CodexError("auth_error: Codex CLI не авторизован через ChatGPT")
+            self._quota_cache = None
             quota = await self.quota()
-            if quota.get("read_error"):
-                raise QuotaReadError(quota.get("status","unavailable"))
-            blocked, reset = official_limit(quota)
-            if blocked:
-                raise CodexLimitError("Официальный лимит Codex исчерпан", retry_at=reset, launched=False)
-            if quota.get("subscription_only") is not True:
-                raise CodexLimitError("Subscription-only usage not verified", launched=False)
-            if not quota.get("quota") or quota.get("limit_reached") is not False:
-                raise CodexLimitError("Не удалось проверить квоту подписки", launched=False)
+            require_subscription(quota)
             (root / "schema.json").write_text(json.dumps(schema), encoding="utf-8")
             for name in role_skills:
                 skill = self.skills_root / name / "SKILL.md"
@@ -494,7 +526,7 @@ class Codex:
             elapsed = time.monotonic() - started
             if code != 0 or not result.is_file():
                 if trace:
-                    trace(state="failed")
+                    trace(state="failed",usage=json.dumps({**audit,"incomplete":True}))
                 if re.search(rb"usage limit|rate.limit|retry after|insufficient.quota|try again at", stdout + stderr, re.I):
                     raise CodexLimitError("Codex сообщил об ограничении использования")
                 raise CodexError("Codex не вернул структурированный результат")
@@ -507,7 +539,7 @@ class Codex:
                 except (ValueError, UnicodeError):
                     continue
                 if event.get("type") == "turn.completed":
-                    usage = event.get("usage", {})
+                    record_turn(usage,event.get("usage"))
                 item = event.get("item") or {}
                 if (event.get("type") == "item.completed" and item.get("type") == "web_search"
                         and item.get("query") and item.get("results")):
@@ -515,6 +547,8 @@ class Codex:
                     for hit in item["results"]:
                         if isinstance(hit,dict) and isinstance(hit.get("url"),str) and hit["url"].startswith("https://"):
                             urls[hit["url"].split("#")[0]] = str(hit.get("snippet",""))[:800]
+            if not usage:
+                usage["incomplete"]=True
             if search and not searches:
                 if trace:
                     trace(state="failed")
@@ -535,7 +569,7 @@ class Codex:
                 data["sources"] = [{"url":url,"quote":quotes.get(url,""),"snippet":snippet}
                                    for url,snippet in urls.items()]
             if trace:
-                trace(result=json.dumps(data, ensure_ascii=False), usage=json.dumps({**usage,**audit}), state="done")
+                trace(result=json.dumps(data, ensure_ascii=False), usage=json.dumps({**audit,**usage}), state="done")
             return CodexResult(data, model, effort, elapsed, usage)
 
     async def analyze(self, projects):

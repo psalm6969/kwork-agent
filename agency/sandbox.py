@@ -145,7 +145,7 @@ class SandboxMarketplace:
             brief = "Требуется уточнение объёма. Покупатель предоставит данные позже."
         elif not self.public:
             data = "Стартовая публичная страница предоставлена" if case.id == "26" else "Входной файл предоставлен заказчиком"
-            brief += f" Направление: {case.category}. {data}. Нужен один проверяемый итоговый файл."
+            brief += f" {data}. Нужен один проверяемый итоговый файл."
         event = self.store.query("SELECT created_at FROM events WHERE label='published' ORDER BY id LIMIT 1")
         budget, days = self.terms[:2] if self.terms else (1800, 2)
         if case.id in TERMS:
@@ -1232,12 +1232,29 @@ class SandboxRun:
             else:
                 spec["deadline"] = self.store.query("SELECT deadline FROM orders WHERE id=?", (key,))[0]["deadline"]
             directory = self.orders.workspace(oid)
+            if saved:
+                task_path = self.orders.confined(directory / "task.md", directory)
+                spec_path = self.orders.confined(directory / "requirements.json", directory)
+                recorded = json.loads(spec_path.read_text(encoding="utf8"))
+            if spec.get("kind")=="technical_project" and (not saved or "negotiation" in recorded):
+                receipts=self.store.query("SELECT proposal FROM sandbox_receipts WHERE project_id=?",(key,))
+                confirmation = None
+                if getattr(self,"execution_eval",False) and revision==0:
+                    confirmation = {"type":"owner_trial","buyer":False}
+                elif self.store.query("SELECT 1 FROM sqlite_master WHERE name='sandbox_agreements'"):
+                    bound = self.store.query("""SELECT m.id,m.body,a.price_rubles,a.days FROM sandbox_agreements a
+                        JOIN messages m ON a.inbound_id=m.id AND m.order_id=a.case_id
+                        WHERE a.case_id=? AND a.revision=? AND a.outcome='confirmed' AND m.direction='inbound'""",
+                        (key,max(1,revision)))
+                    if bound:
+                        confirmation = bound[0]
+                spec["negotiation"] = dict(original=self.case.brief, revision=revision, confirmation=confirmation,
+                    proposal=json.loads(receipts[0]["proposal"]) if receipts else None,
+                    confirmed_scope=scope, materials=sorted(self.case.attachments if self.market.public else spec.get("attachments",[])))
             if not saved:
                 self.orders.create(oid, scope, spec, replaces=self.market.order_key(revision-1) if revision>1 else None, resume=True)
             else:
-                task_path = self.orders.confined(directory / "task.md", directory)
-                spec_path = self.orders.confined(directory / "requirements.json", directory)
-                if task_path.read_text(encoding="utf8") != scope or json.loads(spec_path.read_text(encoding="utf8")) != spec:
+                if task_path.read_text(encoding="utf8") != scope or recorded != spec:
                     raise OrderError("Изменилось ТЗ текущей версии")
             if spec.get("approved"):
                 name, checksum = spec["approved"]

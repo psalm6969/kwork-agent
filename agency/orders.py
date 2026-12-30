@@ -1,7 +1,7 @@
 """Isolated local order jobs with independent checks and explicit delivery preparation."""
 from dataclasses import dataclass
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import hashlib
 import json
 import os
@@ -105,6 +105,7 @@ class OrderInputs:
 
 class OrderExecutor:
     def __init__(self, root, store=None):
+        self.project_checks = {}
         self.root = Path(root).resolve()
         self.store = store
 
@@ -265,10 +266,73 @@ class OrderExecutor:
             self.store.event("Состояние заказа", f"{order_id}: {status}")
         return OrderResult(order_id, status, artifact, report, message)
 
+    def policy_digest(self, order_id):
+        value = json.dumps(["technical-v7",self.project_checks.get(order_id)],sort_keys=True,allow_nan=False)
+        return hashlib.sha256(value.encode()).hexdigest()
+
+    def _input_manifest(self, directory):
+        root = directory / "input"
+        manifest = {}
+        for path in root.iterdir():
+            if not path.is_file() or path.stat().st_nlink != 1:
+                raise OrderError("Invalid input type")
+            manifest["input/"+path.name] = digest(self.confined(path,root))
+        return manifest
+
+    def checked_candidate(self, order_id):
+        """Recover bytes for revalidation only. This never grants a delivery or restores a receipt."""
+        if not self.store or not self.store.simulation:
+            return None
+        directory = self.workspace(order_id)
+        with order_lock(directory):
+            if not self.store.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='checked_versions'"):
+                return None
+            if self.store.query("SELECT 1 FROM orders WHERE id=? AND status IN ('superseded','revision_required')",(order_id,)):
+                return None
+            _,spec,hashes = read_brief_snapshot(self.confined(directory/"task.md",directory),
+                                               self.confined(directory/"requirements.json",directory))
+            if overdue(spec):
+                return None
+            for row in self.store.query("""SELECT * FROM checked_versions WHERE order_id=? AND expires>?
+                                           ORDER BY id DESC LIMIT 2""",(order_id,now())):
+                if hashlib.sha256(row["report"]).hexdigest()!=row["digest"]:
+                    raise OrderError("Corrupt checked report")
+                report = json.loads(row["report"])
+                if (report["order_id"]!=order_id or report["status"]!="qa_passed"
+                        or report["sha256"]!=hashlib.sha256(row["artifact"]).hexdigest()):
+                    raise OrderError("Corrupt checked distribution")
+                if (report.get("policy_digest")==self.policy_digest(order_id)
+                        and all(report[key]==v for key,v in hashes.items())
+                        and report.get("inputs")==self._input_manifest(directory)):
+                    return Material(report["file"],row["artifact"])
+        return None
+
     def certify(self, order_id, path, report):
         data = json.dumps({**report, "order_id": order_id, "proof_version": 3}, ensure_ascii=False).encode()
+        saved = None
+        if "policy_digest" in report:
+            directory = self.workspace(order_id)
+            if (report["policy_digest"]!=self.policy_digest(order_id) or report["status"]!="qa_passed"
+                    or report.get("inputs")!=self._input_manifest(directory)):
+                raise OrderError("Unverified input set or obsolete policy")
+            if self.store and self.store.simulation:
+                saved = self.confined(directory/"output"/report["file"],directory/"output").read_bytes()
+                if hashlib.sha256(saved).hexdigest()!=report["sha256"]:
+                    raise OrderError("Changed distribution")
         if self.store:
             with self.store.connection(immediate=True) as db:
+                if saved is not None:
+                    db.execute("""CREATE TABLE IF NOT EXISTS checked_versions(
+                        id INTEGER PRIMARY KEY, order_id TEXT NOT NULL, digest TEXT NOT NULL,
+                        report BLOB NOT NULL, artifact BLOB NOT NULL, expires TEXT NOT NULL,
+                        UNIQUE(order_id,digest))""")
+                    expires=(datetime.now(timezone.utc)+timedelta(days=7)).isoformat()
+                    db.execute("DELETE FROM checked_versions WHERE expires<=?",(now(),))
+                    db.execute("""INSERT OR IGNORE INTO checked_versions(order_id,digest,report,artifact,expires)
+                                  VALUES(?,?,?,?,?)""",(order_id,hashlib.sha256(data).hexdigest(),data,saved,expires))
+                    db.execute("""DELETE FROM checked_versions WHERE order_id=? AND id NOT IN
+                                  (SELECT id FROM checked_versions WHERE order_id=? ORDER BY id DESC LIMIT 2)""",
+                               (order_id,order_id))
                 db.execute("CREATE TABLE IF NOT EXISTS qa_receipts(order_id TEXT PRIMARY KEY, report_sha256 TEXT NOT NULL)")
                 db.execute("INSERT OR REPLACE INTO qa_receipts VALUES (?,?)", (order_id, hashlib.sha256(data).hexdigest()))
         publish(path, data)
@@ -304,7 +368,19 @@ class OrderExecutor:
                 raise OrderError("Артефакт изменился после QA")
             requirements = self.confined(directory / "requirements.json", directory)
             brief = self.confined(directory / "task.md", directory)
-            _, spec, hashes = read_brief_snapshot(brief, requirements)
+            text, spec, hashes = read_brief_snapshot(brief, requirements)
+            from .project_qa import prerequisites
+            prerequisites(text,spec)
+            if spec.get("kind")=="technical_project" and report.get("inputs")!=self._input_manifest(directory):
+                raise OrderError("Input inventory changed after QA")
+            if spec.get("kind") == "technical_project" and report.get("policy_digest") != self.policy_digest(order_id):
+                raise OrderError("QA policy changed. Revalidation required")
+            if spec.get("kind")=="technical_project" and not spec.get("deliverable"):
+                qa = report.get("qa",{})
+                if (report.get("product_policy")!=2 or qa.get("passed") is not True
+                        or qa.get("artifact")!=artifact.checksum
+                        or not spec.get("web") and qa.get("revision")!=report.get("execution")):
+                    raise OrderError("Project requires renewed independent QA")
             if overdue(spec):
                 raise OrderError("Срок заказа истёк")
             if any(report[key] != value for key, value in hashes.items()):

@@ -237,7 +237,7 @@ def test_kwork_scout_uses_new_then_rechecks_all_and_keeps_history(tmp_path):
     adapter = SimpleNamespace(name="kwork", scan_scope="verified-pagination",
                               supports_scout_filters=True, scout_session=session)
     agency = Agency(store, [adapter], stop_file=tmp_path / "stop.flag", external_writes=False)
-    store.update(scout_mode="initial")
+    store.update(scout_mode="initial", scout_rubrics="favorites")
     asyncio.run(agency.scan())
     assert store.settings()["scout_mode"] == "incremental"
     asyncio.run(agency.scan())

@@ -4,6 +4,7 @@ import re
 
 from .codex import object_schema
 from .orders import OrderError
+from .project_runtime import NODE
 
 S = {"type": "string"}
 PLAN = object_schema({
@@ -28,7 +29,7 @@ def customer_examples(text, files, entry, keys):
         return []
     examples = []
     # Explicit invocations with JSON output, including positional arguments.
-    exe = "node" if entry.endswith(".js") else "python"
+    exe = "node" if entry.endswith(NODE) else "python"
     interpreter = "node" if exe == "node" else "python(?:3)?"
     command = rf"{interpreter}\s+{re.escape(entry)}((?:\s+[\w./=-]+)*?)\s*(?:->|=>|→|gives|да[её]т)\s*(\{{[^{{}}]*\}})"
     for args, answer in re.findall(command, text, re.I):
@@ -47,7 +48,7 @@ def stdin_examples(brief, entry):
     """Parse explicit paired labels, independently of the model's QA vectors."""
     if not entry:
         return []
-    exe = "node" if entry.endswith((".js",".mjs",".cjs")) else "python"
+    exe = "node" if entry.endswith(NODE) else "python"
     tests = []
     pattern = (r"(?im)\b(?:stdin|ввод|вход(?:ные данные)?|input)\s*(?:[:=]|(?=[\x60\"]))\s*([^\n;]+?)"
                r"\s*(?:[,;→]|->|=>)?\s*\b(?:stdout|вывод|выход(?:ные данные)?|output)\s*(?:[:=]|(?=[\x60\"]))\s*([^\n;]+)")
@@ -67,6 +68,86 @@ def stdin_examples(brief, entry):
             expected = literal(answer)
         tests.append(([exe,entry],stdin,expected))
     return tests
+
+
+def prerequisites(brief, spec):
+    if spec.get("missing") or spec.get("conflict"):
+        raise OrderError("Clarify missing inputs or conflicting terms before development")
+    if spec.get("product") not in (None,"demo","functional"):
+        raise OrderError("External effect or unknown product requires independent confirmation")
+    agreement = spec.get("negotiation") or {}
+    if agreement:
+        if (not isinstance(agreement,dict) or spec.get("revision") in (None,"") or agreement.get("revision") != spec.get("revision")
+                or agreement.get("confirmed_scope") != brief):
+            raise OrderError("Clarify confirmed scope and revision. Proposal alone is not consent")
+        if spec.get("kind")=="technical_project" and not agreement.get("confirmation"):
+            raise OrderError("Missing confirmation for current order scope")
+    if spec.get("kind")=="technical_project":
+        requested = re.sub(r"(?i)\b(?:google apps script не используем|не создавать реальный объект|не создавайте реальный объект)\b","",brief)
+        if re.search(r"(?i)\.gs\b|google apps script",requested):
+            raise OrderError("Unsupported .gs source package and cloud execution")
+        if re.search(r"(?i)\b(?:созда\w* боев\w* \w+ в облаке|deploy to production|real external (?:object|write)|создать реальный объект)\b",requested):
+            raise OrderError("External effect requires independent confirmation")
+    if (spec.get("deliverable") or spec.get("web")) and (spec.get("effects") or spec.get("verification")
+            or spec.get("deliverable") and spec.get("required_files")):
+        raise OrderError("Unsupported additional obligations for this route")
+
+
+def invariant(brief, actual):
+    # Accept only a whole affirmative clause with a typed value.
+    clause = re.search(r"(?:^|[.;!\n])\s*(?i:always (?:return|print)|всегда (?:возвращать|выводить|выводите)|при любом вводе выведите)\s+(.+?)\s*[.!]?\s*$", brief)
+    if not clause:
+        return False
+    literal = re.split(r"(?i)\s+(?:and (?:log|store|save)|и (?:сохранить|записать))\b",clause[1])[0]
+    literal = re.sub(r"(?i)\s+regardless of input$", "", literal)
+    try:
+        value = strict_json(literal.lower() if literal.lower() in ("true","false") else literal)
+    except ValueError:
+        value = literal
+    return all(type(v) is type(value) and v==value for v in actual)
+
+
+def product_contract(brief, spec, *, universal):
+    """Bind the observable CLI scope to the order, independently of generated cases."""
+    prerequisites(brief,spec)
+    brief = re.sub(r"(?i)\b(?:бд не нужна|google apps script не используем|no database required)\b","",brief)
+    level = spec.get("product", "functional")
+    if level not in ("demo","functional","external"):
+        raise OrderError("Clarify required product level")
+    if spec.get("missing") or spec.get("conflict"):
+        raise OrderError("Clarify missing inputs or conflicting terms before development")
+    if level == "external" or re.search(r"(?i)\b(?:deploy to production|real external (?:object|write)|создать реальный объект)\b",brief):
+        raise OrderError("External effect requires access and independent confirmation. Offline only")
+    if re.search(r"(?i)\b(?:tsc|typescript compiler|tsconfig|webpack|vite)\b",brief):
+        raise OrderError("TypeScript build requires unavailable compiler or bundler")
+    if re.search(r"(?i)\.gs\b|google apps script", brief):
+        raise OrderError("Unsupported deliverable format .gs. No cloud runtime")
+    required = set(spec.get("required_files", []))
+    required.update(re.findall(r"(?i)(?:include|provide|supply|добавить|включить|приложить|в комплект (?:обязательно )?входит)\s+[\x60]?([\w/-]+\.\w+)",brief))
+    from .project_runtime import safe
+    for name in required:
+        safe(name)
+    effects = set(spec.get("effects", []))
+    if re.search(r"(?i)\b(?:database|sqlite3?|postgres\w*|бд|баз\w* данных)\b",brief):
+        effects.add("database")
+    if re.search(r"(?i)\b(?:client for the \w+ service|api client|http[s]? client|http[s]? request|rest client|клиент\w* api|http-запрос\w*)\b",brief):
+        effects.add("client")
+    if re.search(r"(?i)\b(?:write|save|persist|записа\w*|сохрани\w*)\b.{0,48}\b(?:file|файл\w*)\b",brief):
+        effects.add("file")
+    if re.search(r"(?i)\b(?:log|store|save|write|запис\w*|внес\w*)\b[^.\n]{0,90}\.(?:csv|txt|json)\b",brief):
+        effects.add("file")
+    if re.search(r"(?i)\b(?:отправ\w*|отобраз\w+ идентификатор|запрос\w* к API)\b",brief):
+        effects.add("client")
+    if level == "demo" and re.search(r"(?i)\b(?:functional client|working client|рабочий клиент)\b", brief):
+        raise OrderError("Clarify demo versus working client")
+    if level == "demo":
+        if spec.get("effects") or not re.search(r"(?i)\b(?:mockup|demo|prototype|макет|демо|прототип)\b",brief) and effects:
+            raise OrderError("Clarify required effects for a demo")
+        effects.clear()
+    return dict(level=level, required=sorted(required), effects=sorted(effects),
+                instructions=bool(spec.get("product") or effects or re.search(r"(?i)\b(?:readme|инструкци\w*)\b",brief)),
+                route="universal" if universal else "standard",
+                assumption="Offline execution only. Synthetic inputs do not replace required implementation.")
 
 
 def derive(brief, files, *, node=False):
@@ -94,9 +175,9 @@ def derive(brief, files, *, node=False):
                            dict(status=int(failure[1]), mime="application/json", body=json.loads(failure[2]))))
     entry = re.search(r"\bpython(?:3)?\s+([\w./-]+\.py)\b", text)
     if node and not entry:
-        entry = re.search(r"\bnode\s+([\w./-]+\.js)\b", text)
+        entry = re.search(r"\bnode\s+([\w./-]+\.(?:[mc]?js|ts))\b", text)
     name = entry[1] if entry else None
-    executables = [f for f in files if f.endswith((".py",".js",".mjs",".cjs"))]
+    executables = [f for f in files if f.endswith((".py",*NODE))]
     if not name and len(executables)==1 and re.search(r"stdin|ввод|входные данные",brief,re.I):
         name = executables[0]
     return {"protected": sorted(protected), "json_keys": keys, "endpoint": routes[0] if routes else None,
@@ -203,7 +284,7 @@ async def reviewed_plan(worker,brief,original,contract,guard):
     task = ("Independent acceptance from brief only. 4-7 distinct, discriminating cases within contract. "
             "Only real unresolved conflicts affecting specified results go in uncertainties. "
             "Put optional questions, unspecified invalid inputs, defaults and resolved issues in notes. "
-            "Pick one safe .py or .js entry if unspecified. Preserve literal customer examples. "
+            "Pick one safe .py, .js, .mjs, .cjs or native Node .ts entry if unspecified. Preserve literal customer examples. "
             "expected_json is encoded JSON including quotes for plain strings. Independently implement "
             "oracle as Python stdlib script: read json.load(sys.stdin), a list of objects with arguments "
             "(array of strings) and stdin (string). Print JSON array of computed results in order. "
@@ -236,7 +317,8 @@ async def reviewed_plan(worker,brief,original,contract,guard):
                 expected = [value for _,_,value in checks]
                 if json.dumps(actual,sort_keys=True)!=json.dumps([expected[i] for i in indices],sort_keys=True):
                     raise OrderError("Recompute. Output for permuted case indices "+str(indices)+": "+str(actual)[:600])
-                if not trial["examples"] and len({json.dumps(x,sort_keys=True) for x in actual})<2:
+                if (len({json.dumps(x,sort_keys=True) for x in actual})<2
+                        and not invariant(brief,actual)):
                     raise OrderError("Insufficient discrimination")
                 check_coverage(vectors,trial,recalculated=True)
                 return plan
@@ -256,14 +338,14 @@ def compile_plan(plan, files, *, node=False):
     checks, seen = [], set()
     for case in cases:
         name, args, stdin = case["entry"], case["arguments"], case["stdin"]
-        if (not case["criterion"].strip() or name not in files or not name.endswith((".py",".js") if node else ".py")
+        if (not case["criterion"].strip() or name not in files or not name.endswith((".py",*NODE) if node else ".py")
                 or not isinstance(args, list) or not all(isinstance(a, str) and "\0" not in a for a in args)
                 or len(args) > 16 or len(json.dumps(args)) > 3000 or len(stdin.encode()) > 64000
                 or (name, tuple(args), stdin) in seen):
             raise OrderError("Invalid QA vector")
         seen.add((name, tuple(args), stdin))
         expected = strict_json(case["expected_json"])
-        checks.append((["node" if name.endswith(".js") else "python", name, *args], stdin, expected))
+        checks.append((["node" if name.endswith(NODE) else "python", name, *args], stdin, expected))
     return checks
 
 

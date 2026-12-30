@@ -281,7 +281,8 @@ class Agency:
 
         def priority(row):
             cold_start = settings["cold_start"] and not supported_for_auto(row["title"], row["description"])
-            return cold_start, priority_rank(row, priorities)
+            count = row.get("proposal_count")
+            return cold_start, priority_rank(row, priorities), count is None, count if count is not None else 0
 
         if settings["cold_start"] or priorities:
             rows.sort(key=priority)
@@ -448,10 +449,15 @@ class Agency:
 
     async def deliver_order(self, adapter: OrderPlatform, order_id, revision, *, approved=False):
         async with self._order_lock(order_id):
+            if not self.store.simulation or adapter.name != "sandbox":
+                raise PlatformError("Use the revision-bound market action")
+            self._check_order_io(adapter, "submit_delivery")
+
             def before_send():
                 self._check_order_io(adapter, "submit_delivery")
+                if self.orders.verified_delivery(order_id).checksum != artifact.checksum:
+                    raise PlatformError("Delivery changed after approval")
 
-            before_send()
             artifact = await drain_thread(lambda: self.orders.prepare_delivery(
                 order_id, approved=approved, snapshot=adapter.name == "sandbox"))
             async with self._platform_io:
@@ -633,7 +639,7 @@ class Agency:
         if self.store.offer(project.platform, Proposal(project.id, title.strip(), body.strip(), price, days), fingerprint(project)):
             self.store.event("Подготовлен отклик", f"{project.platform}/{project.id}")
 
-    async def send_one(self):
+    async def send_one(self, *, project_id=None):
         if not self.external_writes:
             return False
         async with self._platform_io:
@@ -647,13 +653,14 @@ class Agency:
             rows = self.store.query("""SELECT o.*,p.title AS project_title,p.description AS project_description
                 FROM offers o JOIN projects p ON p.platform=o.platform AND p.id=o.project_id
                 WHERE o.status=? AND o.attempted_at IS NULL AND o.created_at>=? AND o.price>=?
+                AND (? IS NULL OR (o.platform='kwork' AND o.project_id=?))
                 AND (p.status='analyzed' OR (?=1 AND p.status='candidate'))
                 AND o.days>=1 AND o.price<=p.budget_max
                 ORDER BY CASE WHEN ?=1 AND o.days<=2 AND o.price BETWEEN 500 AND 3000 THEN 0 ELSE 1 END,
                     coalesce((SELECT coalesce(json_extract(a.result,'$.secondary_review.original_score'),a.score)
                     FROM project_analysis a WHERE a.platform=o.platform AND a.project_id=o.project_id
                     ORDER BY a.created_at DESC LIMIT 1),0) DESC, o.created_at LIMIT 40""",
-                    ("approved" if semi else "draft", settings["auto_since"], settings["min_budget"], live,
+                    ("approved" if semi else "draft", settings["auto_since"], settings["min_budget"], project_id, project_id, live,
                      settings["cold_start"]))
             if not sandbox and not semi and not live:
                 from .assessment import supports_offer
@@ -698,11 +705,13 @@ class Agency:
                 self.store.finish_offer(adapter.name, proposal.project_id, "unknown", str(exc), only_started=True)
                 self.store.update(paused=True)
                 return False
-            self.store.finish_offer(adapter.name, proposal.project_id, result.state, result.detail)
-            if result.observed_connects is not None:
-                self.store.write("INSERT OR IGNORE INTO offer_connect_observations VALUES(?,?,?,?,?)",
-                                 (adapter.name, proposal.project_id, *result.observed_connects, now()))
+            self.store.finish_offer(adapter.name, proposal.project_id, result.state, result.detail,
+                                    observed_connects=result.observed_connects)
             self.store.event("Состояние отклика", f"{adapter.name}/{proposal.project_id}: {result.state}. {result.detail}")
+            if result.state == "blocked" and result.detail.startswith("PORTFOLIO_REQUIRED: "):
+                category = result.detail.removeprefix("PORTFOLIO_REQUIRED: ")
+                self.store.event("Требуется портфолио Kwork",
+                                 f"Рубрика: {category}. https://kwork.ru/projects/{proposal.project_id}/view. Отклик не отправлен; загрузите подходящие работы вручную.")
             if result.state in ("unknown", "blocked") and any(flag in result.detail.casefold()
                 for flag in ("http_403", "http_429", "http 403", "http 429", "captcha", "challenge", "ограничил доступ")):
                 self.stop()

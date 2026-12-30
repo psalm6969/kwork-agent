@@ -9,7 +9,7 @@ from . import web_qa
 from .codex import CodexError, CodexLimitError, object_schema
 from .discovery import bound_quote, discover, extract
 from .project_container import ContainerProject, IMAGE
-from .project_runtime import validate
+from .project_runtime import validate, ExportError
 from .privacy import has_credentials
 from .research import PublicResearch, ResearchError
 from .wasm import GuestError
@@ -17,19 +17,30 @@ from .wasm import GuestError
 TEXT = {"type":"string"}
 # Only regular files are exported. Dependencies installed locally are not deliverables.
 EXPORT = """
-import os, pathlib, json, base64
+import os, pathlib, json, base64, hashlib
+def fail(code,path):
+    print(hashlib.sha256(os.fsencode(path)).hexdigest()[:16])
+    raise SystemExit(code)
 tree = {}
 total = 0
 for root,dirs,names in os.walk('.'):
+    for d in dirs:
+        if (pathlib.Path(root)/d).is_symlink():
+            fail(40,pathlib.Path(root)/d)
     dirs[:] = [d for d in dirs if d not in ('node_modules','__pycache__','.pytest_cache','.git','.venv')]
     for n in names:
         p=pathlib.Path(root)/n
-        if p.is_symlink() or not p.is_file():
-            raise ValueError('regular files only')
+        if p.is_symlink() or not p.is_file() or p.stat().st_nlink != 1:
+            fail(40,p)
         total += p.stat().st_size
-        if total > 16*1024*1024 or len(tree)>=1024:
-            raise ValueError('snapshot size')
-        tree[str(p)]=base64.b64encode(p.read_bytes()).decode() if n.endswith(('.png','.jpeg','.jpg')) else p.read_text(encoding='utf8')
+        if total > 16*1024*1024:
+            fail(41,p)
+        if len(tree)>=1024:
+            fail(42,p)
+        try:
+            tree[str(p)]=base64.b64encode(p.read_bytes()).decode() if n.endswith(('.png','.jpeg','.jpg')) else p.read_bytes().decode('utf8')
+        except UnicodeError:
+            fail(43,p)
 print(json.dumps(tree,ensure_ascii=False))
 """
 
@@ -48,6 +59,7 @@ class Toolbox:
         self.calls = 0
         self.tool_bytes = 0
         self.checkpoint = None
+        self.drafts = None
         self.reader = PublicResearch(set())
         self.reader.page_budget = 8<<20
         self.hits, self.evidence = {}, {}
@@ -196,7 +208,11 @@ class Toolbox:
             return self.tree
         code, raw = await self.execute(["python","-I","-S","-c",EXPORT],24<<20)
         if code:
-            raise GuestError("Remove unsupported or oversized generated files before export")
+            rule={40:"link",41:"size",42:"count",43:"encoding"}.get(code)
+            if rule and len(raw.strip())==16 and all(c in "0123456789abcdef" for c in raw.strip()):
+                error=GuestError if code==40 else ExportError
+                raise error(f"Export rule={rule} id={raw.strip()}. Keep regular UTF-8 files and valid images only. Move scratch data to /tmp")
+            raise GuestError("Unconfirmed workspace export")
         tree = json.loads(raw)
         if not isinstance(tree,dict) or not all(isinstance(t,str) for t in tree.values()):
             raise GuestError("Invalid workspace snapshot")
@@ -209,13 +225,14 @@ class Toolbox:
             raise GuestError("Tool unavailable")
         if name == "terminal":
             code, text = await self.execute(["sh","-c",args["command"]],1<<20)
-            if self.checkpoint and self.archive:
+            if self.checkpoint and self.drafts:
                 try:
                     tree = await self.snapshot()
                 except GuestError as exc:
                     raise GuestError(f"{exc}. Workspace not saved. Inspect and correct the file in /work before finishing.") from None
                 self.guard()
-                self.archive.save_workspace(self.checkpoint,tree)
+                if tree:
+                    self.drafts.save_workspace(self.checkpoint,tree)
             budget = min(48000,12000+len(self.tree)*256)
             if len(text)>budget:
                 text = text[:budget//2]+"\n[truncated; page with sed]\n"+text[-budget//2:]

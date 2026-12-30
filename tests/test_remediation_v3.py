@@ -171,7 +171,8 @@ def test_scout_timeout_leaves_order_work_and_notifications_running(tmp_path, mon
     assert milestones == ["order", "scout failed", "telegram", "order", "telegram"]
 
 
-def test_scout_default_window_recovers_viewed_project_and_marks_depth_cap(tmp_path):
+@pytest.mark.parametrize("rubrics", ["all","favorites"])
+def test_scout_default_window_recovers_viewed_project_and_marks_depth_cap(tmp_path,rubrics):
     class Source:
         name = "kwork"
         scan_scope = "verified-pagination"
@@ -189,12 +190,14 @@ def test_scout_default_window_recovers_viewed_project_and_marks_depth_cap(tmp_pa
             yield fetch
 
     store = Store(tmp_path / "scout.sqlite", simulation=True)
-    assert store.settings()["scout_depth"] == 10
+    assert store.settings()["scout_depth"] == 10 and store.settings()["scout_rubrics"]=="all"
+    if rubrics=="favorites":
+        store.update(scout_rubrics=rubrics)
     source = Source()
     agency = Agency(store, [source], external_writes=False)
     assert asyncio.run(agency.scan()) == (10, 10)
     assert asyncio.run(agency.scan()) == (10, 10)
-    assert source.calls == [("favorites", "all")] * 10 + [("favorites", "new")] * 10
+    assert source.calls == [(rubrics, "all")] * 10 + [(rubrics, "new")] * 10
     store.write("UPDATE scout_walks SET started_at=? WHERE scope LIKE '%/all'",
                 ((datetime.now(timezone.utc) - timedelta(minutes=61)).isoformat(),))
     assert asyncio.run(agency.scan()) == (10, 10)

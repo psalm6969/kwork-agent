@@ -1,6 +1,7 @@
 """Platform order intake and approved operation boundary for the shared executor."""
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import sqlite3
 import json
 
@@ -24,6 +25,10 @@ CREATE TABLE IF NOT EXISTS market_messages (
  platform TEXT NOT NULL, kind TEXT NOT NULL, remote_id TEXT NOT NULL, message_id TEXT NOT NULL,
  direction TEXT NOT NULL, body TEXT NOT NULL, observed_at TEXT NOT NULL,
  PRIMARY KEY(platform,kind,remote_id,message_id)
+);
+CREATE TABLE IF NOT EXISTS market_scope (
+ platform TEXT NOT NULL, remote_id TEXT NOT NULL, revision TEXT NOT NULL, snapshot TEXT NOT NULL,
+ PRIMARY KEY(platform,remote_id,revision)
 );
 CREATE TABLE IF NOT EXISTS market_order_revisions (
  platform TEXT, remote_id TEXT, revision TEXT NOT NULL, local_order TEXT NOT NULL,
@@ -115,15 +120,22 @@ class MarketOrders:
                            ((platform, i, row.title, row.text, now()) for i, row in enumerate(records)))
         return len(records)
 
-    async def refresh_details(self, platform, kind, key):
-        row = self.record(platform, kind, key)
+    async def refresh_details(self, platform, kind, key, *, expected_project=None, candidate=None):
+        ref = candidate or self.ref(self.record(platform, kind, key))
         method = {"order": "read_order", "thread": "read_conversation"}[kind]
         adapter = self.agency.platforms[platform]
         async with self.agency._platform_io:
             self.agency._check_order_io(adapter, method)
-            details = await getattr(adapter, method)(self.ref(row))
-        if details.ref.key != row["remote_id"] or details.ref.path != row["path"]:
+            details = await getattr(adapter, method)(ref)
+        if expected_project is not None and details.source_project != expected_project:
+            raise PlatformError("Не подтверждена связь с выбранным проектом")
+        if details.ref.key != key or details.ref.path != ref.path:
             raise PlatformError("Адаптер вернул содержимое другого заказа или диалога")
+        if candidate:
+            self.register_reference(platform, kind, candidate)
+        row = self.record(platform, kind, key)
+        if row["path"] != ref.path:
+            raise PlatformError("Изменился адрес операции")
         stamp = now()
         with self.store.connection(immediate=True) as db:
             db.execute("""UPDATE market_records SET brief=?,attachments=?,changed_at=?,status=coalesce(?,status)
@@ -132,6 +144,28 @@ class MarketOrders:
                         stamp, details.observed_state, platform, kind, key))
             if kind == "order":
                 revision = order_revision(details.brief, details.attachments, details.revision)
+                offer = db.execute("""SELECT p.description,o.body,o.price,o.days FROM projects p LEFT JOIN offers o
+                    ON p.platform=o.platform AND p.id=o.project_id AND o.status='sent'
+                    WHERE p.platform=? AND p.id=?""",(platform,details.source_project)).fetchone()
+                snapshot = json.dumps(dict(source=details.source_project, original=dict(offer) if offer else None,
+                    scope=details.brief, attachments=[asdict(item) for item in details.attachments],
+                    incoming=[asdict(m) for m in details.messages if m.direction=="inbound"]),
+                    sort_keys=True,ensure_ascii=False)
+                db.execute("INSERT OR IGNORE INTO market_scope VALUES(?,?,?,?)",(platform,key,revision,snapshot))
+                changed = db.execute("""SELECT 1 FROM market_scope WHERE platform=? AND remote_id=?
+                    AND revision=? AND snapshot<>?""",(platform,key,revision,snapshot)).fetchone()
+                if changed:
+                    db.execute("UPDATE market_scope SET snapshot=? WHERE platform=? AND remote_id=? AND revision=?",
+                               (snapshot,platform,key,revision))
+                    db.execute("""UPDATE orders SET status='revision_required',updated_at=?
+                        WHERE id=? AND status NOT IN ('superseded','accepted','closed','cancelled','delivered')""",
+                        (stamp,row["local_order"]))
+                    db.execute("""UPDATE external_actions SET state='stale',changed_at=? WHERE platform=?
+                        AND target=? AND state IN ('pending','approved') AND kind IN ('download','delivery')""",
+                        (stamp,platform,key))
+                # Keep immutable scope history independently of the platform's revision tag.
+                db.execute("INSERT OR IGNORE INTO market_scope VALUES(?,?,?,?)",
+                           (platform,key,"scope:"+sha256(snapshot.encode()).hexdigest(),snapshot))
                 db.execute("INSERT OR REPLACE INTO market_revision_heads VALUES(?,?,?)", (platform, key, revision))
                 if row["local_order"]:
                     db.execute("""UPDATE orders SET status='revision_required',updated_at=? WHERE id=?
@@ -178,7 +212,10 @@ class MarketOrders:
             self.store.write("UPDATE orders SET status=?,updated_at=? WHERE id=?", (state, now(), row["local_order"]))
         if state in {"submitted", "accepted", "closed", "cancelled"}:
             return {"state": state, "order": row["local_order"]}
-        if state in {"active", "changes_requested"} and row["local_order"] and self.bound_revision(row) != self.revision(row):
+        revised = row["local_order"] and self.store.query(
+            "SELECT 1 FROM orders WHERE id=? AND status='revision_required'",(row["local_order"],))
+        if state in {"active", "changes_requested"} and row["local_order"] and (
+                revised or self.bound_revision(row) != self.revision(row)):
             if not await self._bind_revision(platform, key, row, details):
                 return {"state": "revision_review", "order": row["local_order"]}
             row = self.record(platform, "order", key)
@@ -224,16 +261,41 @@ class MarketOrders:
                 return False
             previous = self.store.query("""SELECT local_order FROM market_order_revisions
                 WHERE platform=? AND remote_id=? AND revision=?""", (platform, key, revision))
-            if previous:
-                return previous[0]["local_order"] == name
-            if not details.brief or not details.attachments:
+            if previous and previous[0]["local_order"] != name:
+                return False
+            if not details.brief:
                 return False
             workspace = self.agency.orders.workspace(name)
             spec = json.loads(self.agency.orders.confined(workspace / "requirements.json", workspace).read_text(encoding="utf-8"))
             updated = execution_spec(self.agency, details.brief, [item.name for item in details.attachments])
             if not updated:
                 return False
-            spec = {**updated, **({"deadline": spec["deadline"]} if "deadline" in spec else {})}
+            if updated.get("kind")!=spec.get("kind") or details.brief != self.agency.orders.confined(
+                    workspace/"task.md",workspace).read_text(encoding="utf8"):
+                return False
+            if any(updated.get(k)!=spec.get(k) for k in ("runtime","source","deliverable","web")):
+                return False
+            snapshot = self.store.query("SELECT snapshot FROM market_scope WHERE platform=? AND remote_id=? AND revision=?",
+                                        (platform,key,revision))
+            if not snapshot:
+                return False
+            scope = snapshot[0]["snapshot"]
+            current = sha256(scope.encode()).hexdigest()
+            if previous:
+                old_scope = self.store.query("SELECT snapshot FROM market_scope WHERE platform=? AND remote_id=? AND revision=?",
+                    (platform,key,"scope:"+spec.get("scope_sha256","")))
+                if not old_scope or spec["kind"]!="technical_project":
+                    return False
+                prior,latest = json.loads(old_scope[0]["snapshot"]),json.loads(scope)
+                history = prior.pop("incoming")
+                messages = latest.pop("incoming")
+                if (prior!=latest or len(messages)<=len(history) or messages[:len(history)]!=history
+                        or len({m["key"] for m in messages})!=len(messages)):
+                    return False
+                local = f"{base}-c{current[:16]}"
+            spec = {**spec,**updated,"revision":revision,"previous_order":name,"scope_sha256":current}
+            if spec.get("negotiation"):
+                return False
             if self.store.query("""SELECT 1 FROM external_actions WHERE platform=? AND kind='delivery' AND target=?
                                   AND state IN ('executing','unknown')""", (platform, key)):
                 return False
@@ -247,13 +309,12 @@ class MarketOrders:
             with self.store.connection(immediate=True) as db:
                 db.execute("UPDATE market_records SET local_order=? WHERE platform=? AND kind='order' AND remote_id=?",
                            (local, platform, key))
-                db.execute("INSERT INTO market_order_revisions VALUES(?,?,?,?)", (platform, key, revision, local))
+                db.execute("INSERT OR REPLACE INTO market_order_revisions VALUES(?,?,?,?)", (platform, key, revision, local))
             return True
 
     def _allows_automatic_delivery(self, platform):
         adapter = self.agency.platforms.get(platform)
-        # Fixtures and other existing transports are outside the Kwork browser contract.
-        return not getattr(adapter, "requires_release", False) or all(
+        return adapter is not None and all(
             getattr(adapter, flag, False) is True for flag in
             ("delivery_revision_atomic", "supports_transfer_evidence", "supports_delivery_snapshot"))
 
@@ -379,6 +440,12 @@ class MarketOrders:
             work = self.agency.orders.workspace(order_id)
             if work.exists():
                 raise PlatformError("Каталог локального заказа уже занят")
+            revision = self.revision(row)
+            snapshot = self.store.query("SELECT snapshot FROM market_scope WHERE platform=? AND remote_id=? AND revision=?",
+                                        (platform,key,revision))
+            if snapshot:
+                from hashlib import sha256
+                spec = dict(spec,revision=revision,scope_sha256=sha256(snapshot[0]["snapshot"].encode()).hexdigest())
             await drain_thread(self.agency.orders.create, order_id, row["brief"], spec)
             with self.store.connection(immediate=True) as db:
                 db.execute("UPDATE market_records SET local_order=? WHERE platform=? AND kind='order' AND remote_id=?",
@@ -413,7 +480,19 @@ class MarketOrders:
                                                                "revision": revision, "source_sha256": found[0].get("sha256")})
 
     def verify_order_inputs(self, row, revision):
-        directory = self.agency.orders.workspace(row["local_order"]) / "input"
+        workspace = self.agency.orders.workspace(row["local_order"])
+        directory = workspace / "input"
+        spec = json.loads(self.agency.orders.confined(workspace/"requirements.json",workspace).read_text(encoding="utf8"))
+        if spec.get("scope_sha256") or self.store.settings()["mode"]=="full_auto":
+            snapshots = self.store.query("SELECT snapshot FROM market_scope WHERE platform=? AND remote_id=? AND revision=?",
+                                         (row["platform"],row["remote_id"],revision))
+            if (not snapshots or spec.get("revision")!=revision or
+                    sha256(snapshots[0]["snapshot"].encode()).hexdigest()!=spec.get("scope_sha256")):
+                raise PlatformError("Order scope needs revalidation")
+            if self.store.settings()["mode"]=="full_auto":
+                expected = sorted(a["name"] for a in json.loads(row["attachments"] or "[]"))
+                if sorted(p.name for p in directory.iterdir())!=expected:
+                    raise PlatformError("Unexpected order inputs")
         downloads = self.store.query("""SELECT a.state,a.payload,p.evidence FROM external_actions a LEFT JOIN action_phases p
             ON p.id=a.id AND p.phase='download_saved' WHERE a.platform=? AND a.kind='download'
             AND a.target=? AND json_extract(a.payload,'$.revision')=?
@@ -424,6 +503,8 @@ class MarketOrders:
             if entry and entry["state"] != "confirmed":
                 raise PlatformError("Исходное вложение требует сверки")
             checksum = source.get("sha256") or (json.loads(entry["evidence"])["sha256"] if entry and entry["evidence"] else None)
+            if not checksum and self.store.settings()["mode"]=="full_auto":
+                raise PlatformError("Unverified attachment")
             if checksum:
                 target = self.agency.orders.confined(directory / source["name"], directory)
                 if not target.is_file() or digest(target) != checksum:
@@ -457,7 +538,7 @@ class MarketOrders:
             raise PlatformError("Состояние заказа не допускает подготовку к сдаче")
         return self.stage_delivery(platform, key)
 
-    async def execute_approved(self, identity, *, acceptance=False):
+    async def execute_approved(self, identity, *, acceptance=False, expected_project=None, scope_guard=None):
         action = self.actions.get(identity)
         if not action or action["state"] != "approved":
             raise PermissionError("Требуется подтверждение владельца")
@@ -469,19 +550,24 @@ class MarketOrders:
             if not isinstance(adapter, Kwork):
                 raise PermissionError("Техническая приёмка доступна только через рабочий браузерный адаптер")
 
-        strict_delivery = kind == "delivery" and (acceptance or (
-            getattr(adapter, "requires_release", False) and self.store.settings()["mode"] == "full_auto"))
+        mode = self.store.settings()["mode"]
+        strict_delivery = kind == "delivery" and (acceptance or expected_project is not None or mode == "full_auto")
 
         def guard():
             settings = self.store.settings()
+            if (settings["mode"] != mode or self.agency.platforms.get(platform) is not adapter
+                    or action["expires_at"] <= now()):
+                return False
             if kind == "delivery" and settings["mode"] == "full_auto" and (
                     not self._allows_automatic_delivery(platform) or acceptance
-                    or getattr(adapter, "requires_release", False) and not strict_delivery):
+                    or not strict_delivery):
                 return False
-            if kind == "delivery" and not acceptance and not self.agency.can_release(platform, "upload_order_file") and getattr(adapter, "requires_release", False):
+            if kind == "delivery" and not acceptance and not self.agency.can_release(platform, "upload_order_file") and (strict_delivery or getattr(adapter, "requires_release", False)):
                 return False
-            full = settings["mode"] == "full_auto" and self.store.query(
-                "SELECT 1 FROM action_mandates WHERE id=? AND source='owner_full_auto'", (identity,))
+            full = bool(self.store.query(
+                "SELECT 1 FROM action_mandates WHERE id=? AND source='owner_full_auto'", (identity,)))
+            if full != (mode=="full_auto"):
+                return False
             return bool(adapter and not self.agency.stopped() and not settings["paused"] and not settings["halted"] and not settings["draining"]
                         and self.agency.external_writes
                         and ((settings["mode"] == "semi_auto" and acceptance) or
@@ -497,7 +583,7 @@ class MarketOrders:
             raise PlatformError("Адрес заказа или диалога изменился после подтверждения")
         if kind in {"download", "delivery"}:
             try:
-                fresh = await self.refresh_details(platform, "order", action["target"])
+                fresh = await self.refresh_details(platform, "order", action["target"], expected_project=expected_project)
                 row = self.record(platform, "order", action["target"])
                 self.require_current_order(row, payload.get("revision"))
                 if fresh.observed_state is not None and fresh.observed_state not in {"active", "changes_requested"}:
@@ -512,6 +598,8 @@ class MarketOrders:
 
         def before(baseline=None):
             nonlocal started
+            if scope_guard:
+                scope_guard(baseline)
             if kind in {"download", "delivery"}:
                 latest = self.record(platform, "order", action["target"])
                 if latest["path"] != ref.path or latest["local_order"] != payload["order_id"]:
@@ -519,6 +607,8 @@ class MarketOrders:
                 self.require_current_order(latest, payload["revision"])
                 if kind == "delivery":
                     self.verify_order_inputs(latest, payload["revision"])
+                    if self.agency.orders.verified_delivery(payload["order_id"]).checksum != payload["sha256"]:
+                        raise PlatformError("Delivery policy changed")
                     if digest(file) != payload["sha256"] or digest(qa) != payload["qa_sha256"]:
                         raise PlatformError("Файл или QA изменились перед отправкой")
             if started:
@@ -577,7 +667,7 @@ class MarketOrders:
                         evidence = self.store.query("SELECT baseline FROM action_attempt_evidence WHERE id=?", (identity,))
                         baseline = json.loads(evidence[0]["baseline"]).get("receipts") if evidence else None
                         expected = "submitted" if result.state == "confirmed" else "rejected"
-                        if (not transfer or not isinstance(baseline, list) or transfer.key in baseline
+                        if (not transfer or not transfer.key or not isinstance(baseline, list) or transfer.key in baseline
                                 or transfer.name != file.name or transfer.sha256 != payload["sha256"]
                                 or transfer.state != expected):
                             result = Submission("unknown", "Нет новой однозначной квитанции результата")
@@ -638,7 +728,7 @@ class MarketOrders:
                 or order_revision(details.brief, details.attachments, details.revision) != payload["revision"]):
             return False
         matches = [entry for entry in details.transfers if entry.key not in before["receipts"]]
-        if len(matches) != 1 or matches[0].name != payload["name"] or matches[0].sha256 != payload["sha256"]:
+        if len(matches) != 1 or not matches[0].key or matches[0].name != payload["name"] or matches[0].sha256 != payload["sha256"]:
             return False
         receipt = matches[0]
         if receipt.state in {"submitted", "rejected"}:
