@@ -639,7 +639,7 @@ class Agency:
         if self.store.offer(project.platform, Proposal(project.id, title.strip(), body.strip(), price, days), fingerprint(project)):
             self.store.event("Подготовлен отклик", f"{project.platform}/{project.id}")
 
-    async def send_one(self, *, project_id=None):
+    async def send_one(self, *, project_id=None, trial_ticket=None):
         if not self.external_writes:
             return False
         async with self._platform_io:
@@ -647,7 +647,10 @@ class Agency:
             sandbox = self.store.simulation and settings["mode"] == "sandbox"
             semi = settings["mode"] == "semi_auto"
             live = bool(self.live and settings["mode"] == "live_acceptance" and self.live.can_send())
-            if ((not (sandbox or live) and (not settings["mvp_verified"] or settings["mode"] not in {"full_auto", "semi_auto"}))
+            trial = trial_ticket is not None
+            if trial and not (semi and project_id and not self.live):
+                return False
+            if ((not (sandbox or live or trial) and (not settings["mvp_verified"] or settings["mode"] not in {"full_auto", "semi_auto"}))
                     or settings["paused"] or settings["halted"] or settings["draining"] or self.stopped()):
                 return False
             rows = self.store.query("""SELECT o.*,p.title AS project_title,p.description AS project_description
@@ -676,10 +679,14 @@ class Agency:
                 return False
             if adapter.name == "kwork" and not self.store.kwork_connects_available():
                 return False
-            if not live and getattr(adapter, "requires_release", False) and not self.can_release(adapter.name, "submit"):
-                return False
             proposal = Proposal(row["project_id"], row["title"], row["body"], row["price"], row["days"])
-            if live or getattr(adapter, "requires_release", False):
+            if trial:
+                with self.store.connection() as db:
+                    if not self.store.trial_offer_matches(db, trial_ticket, proposal):
+                        return False
+            elif not live and getattr(adapter, "requires_release", False) and not self.can_release(adapter.name, "submit"):
+                return False
+            if live or trial or getattr(adapter, "requires_release", False):
                 versions = self.store.query("SELECT detail_digest FROM offer_versions WHERE platform=? AND project_id=?",
                                             (adapter.name, proposal.project_id))
                 current = await adapter.detail(proposal.project_id)
@@ -693,9 +700,10 @@ class Agency:
             def before_click():
                 if live and not self.live.can_send():
                     raise PermissionError("Разовая приёмка приостановлена")
-                if not live and getattr(adapter, "requires_release", False) and not self.can_release(adapter.name, "submit"):
+                if not (live or trial) and getattr(adapter, "requires_release", False) and not self.can_release(adapter.name, "submit"):
                     raise PermissionError("Возможность отправки не подтверждена для текущей версии")
-                self.store.before_click(adapter.name, proposal.project_id, self.stopped, limited=live)
+                self.store.before_click(adapter.name, proposal.project_id, self.stopped, limited=live,
+                                        trial_ticket=trial_ticket, proposal=proposal)
 
             try:
                 result = await adapter.submit(proposal, before_click)

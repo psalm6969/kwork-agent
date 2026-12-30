@@ -673,14 +673,37 @@ class Store:
                        (project_id,))
             return True
 
-    def before_click(self, platform, project_id, stop_requested, *, limited=False):
+    def trial_offer_matches(self, db, ticket, proposal):
+        """Only the active, owner-confirmed trial step may use its own offer."""
+        if self.simulation or not ticket or not proposal or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='step_trials'").fetchone():
+            return False
+        row = db.execute("""SELECT t.context,o.title,o.body,o.price,o.days FROM step_trials t
+            JOIN offers o ON o.platform='kwork' AND o.project_id=t.project
+            WHERE t.project=? AND t.phase='offer' AND t.ticket=?
+            AND o.status='approved' AND o.attempted_at IS NULL
+            AND EXISTS (SELECT 1 FROM step_log WHERE project=t.project AND stage='offer' AND result='running')
+            AND NOT EXISTS (SELECT 1 FROM operator_controls WHERE scope='role'
+                            AND name IN ('Sales','CEO') AND paused=1)""", (proposal.project_id, ticket)).fetchone()
+        if not row:
+            return False
+        context = json.loads(row["context"])
+        return (not context.get("manual_offer") and context.get("assessment", {}).get("decision") == "APPROVE"
+                and context.get("proposal") == {k: row[k] for k in ("title", "body", "price", "days")}
+                and proposal == Proposal(proposal.project_id, row["title"], row["body"], row["price"], row["days"]))
+
+    def before_click(self, platform, project_id, stop_requested, *, limited=False, trial_ticket=None, proposal=None):
         with self.connection(immediate=True) as db:
             settings = self._settings(db)
             sandbox = self.simulation and platform == "sandbox" and settings["mode"] == "sandbox"
             semi = settings["mode"] == "semi_auto"
             live = limited and not self.simulation and platform == "kwork" and settings["mode"] == "live_acceptance"
+            trial = trial_ticket is not None
+            if trial and not (semi and platform == "kwork" and proposal and proposal.project_id == project_id
+                              and self.trial_offer_matches(db, trial_ticket, proposal)):
+                raise PermissionError("Подтверждение шага или текст отклика изменились")
             if (stop_requested() or settings["halted"] or settings["paused"] or settings["draining"]
-                    or (not (sandbox or live) and (settings["mode"] not in {"full_auto", "semi_auto"} or not settings["mvp_verified"]))
+                    or (not (sandbox or live or trial) and (settings["mode"] not in {"full_auto", "semi_auto"} or not settings["mvp_verified"]))
                     or (self.simulation and not sandbox)
                     or settings["ai_paused_until"] > now()):
                 raise PermissionError("Отправка отключена")

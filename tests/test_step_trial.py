@@ -260,3 +260,67 @@ def test_monitor_cli_reopens_database(tmp_path,monkeypatch):
     assert result["phase"]=="negotiate" and result["ticket"]!=args.ticket
     assert t.api.sent==["42"]
     assert TrialStore(t.db.path).settings()["confirmed_fee_pct"] is None
+
+def test_trial_acceptance_without_global_release(tmp_path, monkeypatch):
+    """Exercise the CLI with an already used legacy slot and only a synthetic transport."""
+    from agency import main
+    from agency.step_trial import run
+    from types import SimpleNamespace
+
+    t = setup_trial(tmp_path)
+    advance(t,"offer")
+    t.db.update(mvp_verified=False)
+    t.db.write("INSERT INTO live_offer_slot VALUES(1,'99','previous')")
+    for name, value in (("ROOT",tmp_path),("STATE",tmp_path),("STOP",t.a.stop_file)):
+        monkeypatch.setattr(main,name,value)
+    monkeypatch.setattr(main,"read_config",lambda: {})
+    monkeypatch.setattr(main,"Codex",lambda *a, **kw: Model())
+    def adapter(**kw):
+        permit = kw["permit"]
+        assert permit("submit") and not permit("send_order_message") and not permit("deliver_order_file")
+        return t.api
+    monkeypatch.setattr(main,"Kwork",adapter)
+
+    st = t.status()
+    args = SimpleNamespace(command="next",project="42",ticket=st["ticket"],acceptance=True,live=True,
+                           history=False,confirm="wrong",deadline=None,address=None)
+    with pytest.raises(RuntimeError,match="Подтвердите"):
+        asyncio.run(run(args))
+    assert not t.api.sent
+    args.confirm = st["confirm"]
+    assert asyncio.run(run(args))["phase"]=="inbox"
+    assert t.api.sent==["42"]
+    assert t.db.query("SELECT project_id FROM live_offer_slot")==[{"project_id":"99"}]
+    assert not t.db.settings()["mvp_verified"]
+    assert t.db.query("SELECT project_id,state FROM kwork_wallet_uses")==[{"project_id":"42","state":"spent"}]
+    with pytest.raises(RuntimeError,match="Нет действия"):
+        asyncio.run(run(args))
+    assert t.api.sent==["42"]
+
+
+@pytest.mark.parametrize("change",["body","ticket","stop","paused","empty"])
+def test_acceptance_rechecks_at_click(tmp_path, change):
+    t = setup_trial(tmp_path)
+    advance(t,"offer")
+    t.db.update(mvp_verified=False)
+    t.a.can_release=lambda *args:False
+    st=t.status()
+    assert not asyncio.run(t.a.send_one(project_id="42",trial_ticket=st["ticket"]))
+    submit=t.api.submit
+    async def race(proposal,before):
+        if change=="body":
+            t.db.write("UPDATE offers SET body='changed' WHERE project_id='42'")
+        elif change=="ticket":
+            t.db.write("UPDATE step_trials SET ticket='different' WHERE project='42'")
+        elif change=="stop":
+            t.a.stop_file.touch()
+        elif change=="paused":
+            t.db.control("role","Sales",True)
+        else:
+            t.db.write("UPDATE kwork_wallet SET remaining=0")
+        return await submit(proposal,before)
+    t.api.submit=race
+    result=asyncio.run(t.step(st["ticket"],confirm=st["confirm"],acceptance=True))
+    assert result["phase"]=="offer" and not t.api.sent
+    assert not t.db.query("SELECT 1 FROM offer_attempts")
+    assert not t.db.query("SELECT 1 FROM kwork_wallet_uses")

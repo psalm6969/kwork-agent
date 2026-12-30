@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS step_log(
  id INTEGER PRIMARY KEY, project TEXT, stage TEXT, started TEXT, ended TEXT, result TEXT,
  revision TEXT, node TEXT, seconds REAL, calls INTEGER, input_tokens INTEGER, output_tokens INTEGER);
 """
-WRITES = {"offer", "message", "download", "delivery"}
+WRITES = {**CAPABILITIES, "offer": "submit"}
 TERMINAL = {"done", "cancelled"}
 
 
@@ -146,7 +146,7 @@ class Trial:
         require(row["ticket"]==ticket and phase not in TERMINAL,"Шаг неактуален")
         self.guard()
         require(not history or phase=="offer","Сверка только на этапе отклика")
-        require(not acceptance or phase in CAPABILITIES,"Приёмка только для конкретного действия")
+        require(not acceptance or (phase in WRITES and not history and not cancel),"Приёмка только для конкретного действия")
         if not cancel and phase in WRITES:
             require(confirm==self.status()["confirm"],"Подтвердите точное содержимое действия")
         else:
@@ -155,7 +155,8 @@ class Trial:
         self.worker.dag.last = self.worker.dag.upcoming = None
         start = time.monotonic()
         with self.db.connection(immediate=True) as db:
-            claim=db.execute("UPDATE step_trials SET ticket=? WHERE project=? AND ticket=?",(uuid4().hex,self.pid,ticket))
+            claimed_ticket=uuid4().hex
+            claim=db.execute("UPDATE step_trials SET ticket=? WHERE project=? AND ticket=?",(claimed_ticket,self.pid,ticket))
             require(claim.rowcount==1,"Шаг уже выполнен")
             cursor = db.execute("SELECT coalesce(max(rowid),0) FROM codex_runs").fetchone()[0]
             db.execute("UPDATE step_log SET result='interrupted',ended=? WHERE project=? AND result='running'",(now(),self.pid))
@@ -168,7 +169,7 @@ class Trial:
                 self.cancel(phase)
                 next_phase = "cancelled"
             elif phase in WRITES:
-                next_phase = await self.write(phase,owner,history,acceptance)
+                next_phase = await self.write(phase,owner,history,acceptance,claimed_ticket)
             else:
                 next_phase = await self.advance(phase,address,deadline)
             if next_phase in TERMINAL and isinstance(self.db,TrialStore):
@@ -450,7 +451,7 @@ class Trial:
         s.pop("next_node",None)
         return "package"
 
-    async def write(self, phase, owner, history, acceptance):
+    async def write(self, phase, owner, history, acceptance, claimed_ticket):
         s,db=self.s,self.db
         if phase=="offer":
             item=self.offer()
@@ -469,10 +470,18 @@ class Trial:
                     s["note"]="В истории нет подтверждения. Не отправлять повторно"
             elif item["status"] in ("draft","approved") and not item["attempted_at"]:
                 require(not db.control_paused("role","Sales"),"Пауза Sales")
-                require(self.a.external_writes and db.settings()["mvp_verified"] and self.a.can_release("kwork","submit")
-                        and db.kwork_connects_available(),"Нет допуска отправки или коннектов")
+                require(self.a.external_writes and db.settings()["mode"]=="semi_auto","Нужен SEMI AUTO")
+                require(db.kwork_connects_available(),"Нет подтверждённых бесплатных коннектов")
+                require(acceptance or db.settings()["mvp_verified"] and self.a.can_release("kwork","submit"),
+                        "Нет общего допуска. Для выбранного отклика используйте --acceptance с --confirm")
                 require(db.decide_offer("kwork",self.pid,True,self.a.stopped),"Отклик не одобрен")
-                await self.a.send_one(project_id=self.pid)
+                await self.a.send_one(project_id=self.pid,trial_ticket=claimed_ticket if acceptance else None)
+                if acceptance and self.offer()["status"]=="sent":
+                    from .kwork import Kwork
+                    from .release import record_kwork_acceptance
+                    if isinstance(self.api,Kwork) and db.query(
+                            "SELECT 1 FROM kwork_wallet_uses WHERE project_id=? AND state='spent'",(self.pid,)):
+                        record_kwork_acceptance(db,("submit",),self.pid)
             return "inbox" if self.offer()["status"]=="sent" else phase
 
         identity=s["action"]
@@ -536,9 +545,9 @@ async def run(args):
         operations=()
         if args.acceptance:
             rows=db.query("SELECT phase FROM step_trials WHERE project=? AND ticket=?",(args.project,args.ticket))
-            require(writes and rows and rows[0]["phase"] in CAPABILITIES,"Нет действия для приёмки")
+            require(writes and rows and rows[0]["phase"] in WRITES,"Нет действия для приёмки")
             phase=rows[0]["phase"]
-            operations=(CAPABILITIES[phase],) + (("upload_order_file",) if phase=="delivery" else ())
+            operations=(WRITES[phase],) + (("upload_order_file",) if phase=="delivery" else ())
         permit=permits_kwork(db,STOP,modes={"dry_run","semi_auto"},writes=writes,acceptance=operations)
         api=Kwork(browser="chromium",permit=permit,require_authenticated=True,connect_budget=db.kwork_connects_available,
                   update_connects=db.check_observed_kwork_connects)
@@ -597,7 +606,7 @@ def main():
     parser.add_argument("--fee",type=int,choices=range(101),metavar="PERCENT")
     parser.add_argument("--confirm")
     parser.add_argument("--history",action="store_true",help="Только сверка ручного отклика по истории")
-    parser.add_argument("--acceptance",action="store_true",help="Разовая приёмка конкретной операции заказа")
+    parser.add_argument("--acceptance",action="store_true",help="Разовая приёмка выбранного отклика или операции заказа")
     parser.add_argument("--deadline")
     parser.add_argument("--address")
     parser.add_argument("--polls",type=int,default=5)
