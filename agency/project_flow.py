@@ -236,6 +236,8 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
     if not checks:
         guard()
         revision = "oracle-v1" if universal and not web else "criteria-v2"
+        if not web and not universal:
+            revision = "criteria-" + fingerprint_of(project_qa.INSTRUCTION)
         review = await worker.dag.execute(f"{oid}/project/{version}/{revision}", [
             Node("criteria", "QA", acceptance, context={"brief": brief, "contract": contract})])
         if web:
@@ -340,7 +342,9 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
 
     feedback = {}
     previous = None
-    for turn in (1, 2):
+    # A supervised trial can recover from a rejected edit and a failed test in separate steps.
+    max_edits = 4 if spec.get("trial_revision") and isinstance(runtime, ProjectPython) else 2
+    for turn in range(1, max_edits + 1):
         guard()
         payload = {"product": product, "files": tree, "previous": feedback, "revision": version}
         if web:
@@ -362,6 +366,11 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
                     not all(isinstance(x, str) for x in c["argv"]) or not isinstance(c["stdin"], str)
                     for c in commands):
                 raise GuestError("Invalid commands")
+            # Reject invalid argv before scheduling a resumable node. Otherwise every restart
+            # spends its single step retrying the same failed command instead of the next edit.
+            if isinstance(runtime, ProjectPython):
+                for cmd in commands:
+                    runtime.validate_command(candidate, cmd["argv"], cmd["stdin"])
             workbook = None
             if universal and proposal.get("evidence"):
                 from .discovery import evidence_workbook
@@ -377,12 +386,18 @@ async def _project(worker, oid, directory, brief, spec, hashes, inputs, report):
             ])
         except GuestError as exc:
             feedback = {"error": str(exc)}
+            if isinstance(runtime, ProjectPython) and "rule=incomplete_structured_data" in str(exc):
+                feedback["hint"] = ("Rebuild the rejected edit without hand-formatted JSON, including test expectations. "
+                                    "Use json.dumps with dict() or compare parsed json.loads values. Keep regression "
+                                    "tests in the entry module when only one file is requested.")
             db.event("Project validation failed", f"{oid} attempt {turn}: {exc}")
             continue
         verdict = result["acceptance"]
         if not verdict["passed"]:
             tree = candidate
             feedback = {"commands": result["commands"] if db.simulation else [r["exit"] for r in result["commands"]], "failure": verdict.get("error", "Independent output mismatch")}
+            if any(r["argv"][:3] == ["python", "-m", "unittest"] and r["exit"] == 5 for r in result["commands"]):
+                feedback["hint"] = "unittest discovered no tests. Add discoverable test methods to the tested module."
             continue
         guard()
         output = orders.confined(directory / "output/project.zip", directory / "output")

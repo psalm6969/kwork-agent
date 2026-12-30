@@ -143,6 +143,30 @@ def advance(t,until,limit=30):
     pytest.fail(str(t.status()))
 
 
+def test_trial_replans_unsupported_command(tmp_path):
+    t=setup_trial(tmp_path)
+    original=t.a.codex.run
+    edits=[]
+
+    async def invalid_commands(task,prompt,schema):
+        result=await original(task,prompt,schema)
+        if "edits" in result.data:
+            edits.append(prompt)
+            if len(edits)==1:
+                result.data["edits"][0]["text"] = """print('{"value": %d}' % 1)"""
+            elif len(edits)==2:
+                result.data["commands"]=[dict(argv=["python","-"],stdin="print(1)")]
+            elif len(edits)==3:
+                result.data["commands"]=[dict(argv=["python","-m","unittest","-"],stdin="")]
+        return result
+
+    t.a.codex.run=invalid_commands
+    advance(t,"package")
+    assert len(edits)==4 and "json.loads" in edits[1]
+    assert "Unsupported project command" in edits[2]
+    assert "unittest cannot import" in edits[-1]
+
+
 def test_trial_resume_and_isolation(tmp_path):
     t=setup_trial(tmp_path)
     t.db.upsert(Project("kwork","43","other","Foreign","Excel",500,500),viewed=True)
@@ -324,3 +348,70 @@ def test_acceptance_rechecks_at_click(tmp_path, change):
     assert result["phase"]=="offer" and not t.api.sent
     assert not t.db.query("SELECT 1 FROM offer_attempts")
     assert not t.db.query("SELECT 1 FROM kwork_wallet_uses")
+
+def test_trial_estimates_and_release_boundary(tmp_path):
+    from agency.assessment import decision, supports_offer
+    t = setup_trial(tmp_path)
+    a, card = t.a, t.api.card
+    text = "Исправить Python CLI. Внешние сервисы и дополнительные файлы не требуются."
+    assert supports_offer(a, text)
+    assert not supports_offer(a, text + " Подключить внешний API.")
+    row = dict(score=96, technical={"status":"feasible"}, safety={"status":"allowed"},
+               draft={"price":500, "days":1},
+               estimate=dict(hours_low=0, hours_high=1, calls_low=0, calls_high=2, outlook="uncertain"))
+    assert decision(a, card, row)["decision"] == "REVIEW"
+    result = decision(a, card, row, owner_review=True)
+    assert result["decision"] == "APPROVE"
+    assert result["economics"]["hours"] == [0,1]
+    assert result["economics"]["net_hourly_kopecks"] is None
+    row["estimate"]["hours_high"] = None
+    assert decision(a, card, row)["decision"] == "REVIEW"
+    assert "unestimated_effort" in decision(a, card, row, owner_review=True)["economics"]["risks"]
+    row["estimate"]["outlook"] = "unviable"
+    assert decision(a, card, row, owner_review=True)["decision"] == "REVIEW"
+    row["estimate"]["outlook"] = "uncertain"
+    t.db.update(mode="full_auto")
+    assert decision(a, card, row, owner_review=True)["decision"] == "REVIEW"
+    t.db.update(mode="semi_auto")
+    a.codex._quota_cache = None
+    assert decision(a, card, row, owner_review=True)["decision"] == "REVIEW"
+
+
+def test_preflight_reports_pauses_and_capacity(tmp_path):
+    t = setup_trial(tmp_path)
+    t.db.control("role","QA",True)
+    t.db.update(cold_start=True, paused=True)
+    info = preflight(tmp_path)
+    assert info["paused_roles"] == ["QA"] and info["switches"] == ["paused"]
+    assert info["order_slots"] == 2 and info["remaining_today"] == 3
+    assert info["unresolved_offers"] == 0
+
+def test_trial_sales_keeps_analysis_on_quota_error(tmp_path):
+    from agency.codex import QuotaReadError
+    t = setup_trial(tmp_path)
+    advance(t,"sales")
+    async def outage():
+        return {"read_error":True, "status":"network_error"}
+    t.a.codex._quota_cache = None
+    t.a.codex.quota = outage
+    old = t.status()
+    with pytest.raises(QuotaReadError, match="network_error"):
+        asyncio.run(t.step(old["ticket"]))
+    new = t.status()
+    assert new["phase"] == "sales" and new["ticket"] != old["ticket"]
+    assert new["assessment"] == old["assessment"] and not t.offer()
+
+
+def test_confirm_sends_missing_terms_back_to_negotiator(tmp_path):
+    t = setup_trial(tmp_path)
+    advance(t,"confirm")
+    async def clarification(context):
+        assert context["stage"] == "order" and context["files"][0]["name"] == "client.zip"
+        return dict(ready=False, blockers=["Два варианта формата"], message="Какой из двух форматов выбрать?")
+    t.worker.routes.confirm_terms = clarification
+    state = asyncio.run(t.step(t.status()["ticket"],deadline=DEADLINE))
+    assert state["phase"] == "message"
+    assert state["preview"]["text"] == "Какой из двух форматов выбрать?"
+    assert not t.a.codex.seen and not t.db.query("SELECT 1 FROM orders")
+    advance(t,"inbox")
+    assert asyncio.run(t.step(t.status()["ticket"]))["phase"] == "inbox"

@@ -542,7 +542,7 @@ class Agency:
         if getattr(self.codex, "_quota_cache", False) is None:
             quota = await self.codex.quota()
             if quota.get("read_error"):
-                raise QuotaReadError()
+                raise QuotaReadError(quota.get("status","unavailable"))
         redact = pilot_text if self.live else mask
         payload = [
             {"project_id": key, "title": redact(p.title)[:180],
@@ -598,12 +598,12 @@ class Agency:
                          (model, effort, seconds, usage.get("input_tokens"), usage.get("output_tokens"),
                           usage.get("cached_input_tokens"), outcome, now()))
 
-    def _save_analysis(self, project, fingerprints, row):
+    def _save_analysis(self, project, fingerprints, row, *, owner_review=False):
         score = row.get("score")
         if type(score) is not int or not 0 <= score <= 100:
             raise CodexError("Недопустимая оценка выполнимости")
         from .assessment import decision
-        row.update(decision(self,project,row))
+        row.update(decision(self,project,row,owner_review=owner_review))
         row["resources"] = resources(self)
         reason = str(row.get("reason", ""))[:600]
         result = json.dumps(row, ensure_ascii=False)

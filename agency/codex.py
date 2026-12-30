@@ -204,6 +204,7 @@ class Codex:
         self.timeout = timeout
         self.use_full_quota = use_full_quota
         self._quota_cache = None
+        self._last_admission = None
         self._quota_ready = asyncio.Event()
         if not 1 <= concurrency <= 16:
             raise ValueError("Codex concurrency must be between 1 and 16")
@@ -392,7 +393,7 @@ class Codex:
                 return self._quota_cache[1]
             self._quota_ready.clear()
             async with self.probe_scope():
-                for attempt in range(3):
+                for attempt in range(4):
                     self.guard()
                     try:
                         result = await self.inspect(read_quota=True)
@@ -406,7 +407,13 @@ class Codex:
                         return result
                     if result.get("status") in {"auth_error","startup_error","sqlite_open","access_denied"}:
                         break
-                    if attempt < 2:
+                    if attempt >= 2 and result.get("status") != "network_error":
+                        break
+                    if attempt == 1 and result.get("status") == "network_error":
+                        # Allow two reads per connection on transient network errors.
+                        async with self._probe_lock:
+                            await self._close_probe()
+                    if attempt < 3:
                         await asyncio.sleep(1+attempt)
                 return {**result,"read_error":True}
 
@@ -478,9 +485,14 @@ class Codex:
             root = Path(scratch)
             if not await self.check_login():
                 raise CodexError("auth_error: Codex CLI не авторизован через ChatGPT")
-            self._quota_cache = None
+            # Reuse a just-completed preflight once. Later launches must obtain a new snapshot.
+            if self._quota_cache and (self._quota_cache[0] == self._last_admission
+                                      or time.monotonic() - self._quota_cache[0] >= 10):
+                self._quota_cache = None
             quota = await self.quota()
             require_subscription(quota)
+            if self._quota_cache:
+                self._last_admission = self._quota_cache[0]
             (root / "schema.json").write_text(json.dumps(schema), encoding="utf-8")
             for name in role_skills:
                 skill = self.skills_root / name / "SKILL.md"

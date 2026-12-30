@@ -152,12 +152,13 @@ def source_text(name, text):
                         and lines[head.lineno-1][:head.col_offset].rstrip().endswith(b"[")):
                     # Insert only parentheses at token boundaries. Other edits may nest inside.
                     edits.append((head.lineno-1, head.col_offset, head.end_col_offset))
-            if isinstance(node, ast.Slice) and isinstance(node.lower, ast.Name):
+            if isinstance(node, ast.Slice) and (isinstance(node.lower, ast.Name) or
+                    isinstance(node.lower, ast.Constant) and type(node.lower.value) is int):
                 item = node.lower
-                if _secret_key(item.id):
+                if isinstance(item, ast.Name) and _secret_key(item.id):
                     raise error
                 edits.append((item.lineno-1, item.col_offset, item.end_col_offset))
-            # Only unambiguous, single-line Python identifiers. Never modify literal contents.
+            # Only single-line identifiers or script names. Never modify literal contents.
             if isinstance(node, ast.ListComp):
                 first = node.elt
             elif isinstance(node, ast.Dict) and node.keys:
@@ -169,7 +170,8 @@ def source_text(name, text):
             else:
                 continue
             if (isinstance(first, ast.Constant) and isinstance(first.value, str)
-                    and first.value.isidentifier() and first.lineno == first.end_lineno
+                    and (first.value.isidentifier() or isinstance(node, ast.List) and re.fullmatch(r"\w+\.py", first.value))
+                    and first.lineno == first.end_lineno
                     and (isinstance(node, (ast.Dict,ast.ListComp)) or lines[first.lineno-1][first.col_offset:first.col_offset+1] == b"'")
                     and lines[first.lineno-1][:first.col_offset].rstrip().endswith((b"{", b"["))):
                 edits.append((first.lineno-1, first.col_offset, first.end_col_offset))
@@ -270,14 +272,23 @@ class Run:
 
 class ProjectPython(PythonGuest):
     """Fresh WASM memory, immutable project and stdlib per invocation."""
-    tools = "Python 3.13 WASI. python file.py [args] or python -m unittest ...; /project, vendor, no sockets, subprocess or writes."
+    tools = ("Python 3.13 WASI. Only python file.py [args] or python -m unittest ... in /project with vendor. "
+             "No python -, -c, -m zipfile, sockets, subprocess or writes. The runtime packages the ZIP.")
 
-    def run_command(self, tree, argv, stdin=""):
+    @staticmethod
+    def validate_command(tree, argv, stdin):
         if not (2 <= len(argv) <= 32 and argv[0] == "python" and
                 ((argv[1] in tree and argv[1].endswith(".py")) or argv[1:3] == ["-m", "unittest"])):
-            raise GuestError("Unsupported project command")
+            raise GuestError("Unsupported project command. Use python <project-file.py> [args] or python -m unittest. "
+                             "No python -, -c, zipfile or shell. The runtime packages the ZIP automatically.")
+        if argv[1:3] == ["-m", "unittest"] and "-" in argv[3:]:
+            raise GuestError("unittest cannot import '-' from stdin. Run python -m unittest <test_module> "
+                             "with real tests in a project module, or run the CLI directly with example arguments.")
         if len(json.dumps(argv)) > 4096 or len(stdin.encode()) > 256000:
             raise GuestError("Oversized invocation")
+
+    def run_command(self, tree, argv, stdin=""):
+        self.validate_command(tree, argv, stdin)
         w = self.wasmtime
         out, err = Buffer(65536), Buffer(8192)
         with tempfile.TemporaryDirectory(prefix="order-run-") as tmp:

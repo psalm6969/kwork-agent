@@ -61,7 +61,10 @@ def supports_offer(agency, text):
     if WEB.search(text):
         return registry["Docker"]["проверенный образ доступен"]
     if re.search(r"python|\.py\b|питон", text, re.I):
-        if re.search(r"телеграм|telegram|парсинг сайтов|внешн\w+ (?:сервис|api)|деплой|хостинг", text, re.I):
+        # An explicit exclusion is not a requested integration. Keep positive mentions elsewhere.
+        scope = re.sub(r"\b(?:без\s+внешних\s+(?:сервисов|api)|внешние\s+(?:сервисы|api)"
+                       r"(?:\s+и\s+[а-яё-]+(?:\s+[а-яё-]+)?)?\s+не\s+(?:нужны|требуются))\b", "", text, flags=re.I)
+        if re.search(r"телеграм|telegram|парсинг сайтов|внешн\w+ (?:сервис|api)|деплой|хостинг", scope, re.I):
             return False
         return wasi or registry["Docker"]["проверенный образ доступен"]
     return supported_for_auto("", text) or (wasi and bool(re.search(r"excel|xlsx", text, re.I)))
@@ -193,7 +196,8 @@ def economics(agency, project, draft=None, estimate=None):
     estimate = estimate or {}
     def bounds(prefix):
         low, high = (estimate.get(prefix + suffix) for suffix in ("_low", "_high"))
-        if type(low) is int and type(high) is int and 0 < low <= high:
+        minimum = 0 if prefix in ("hours", "calls") else 1
+        if type(low) is int and type(high) is int and minimum <= low <= high and high > 0:
             return [low, high]
         return None
     hours, calls = bounds("hours"), bounds("calls")
@@ -206,8 +210,10 @@ def economics(agency, project, draft=None, estimate=None):
     if any(v == 0 for v in limits.get("headroom_pct", {}).values()):
         risks.append("official_quota")
     if agency.store.simulation is False and re.search(r"(?i)\b(?:python|javascript|node|cli|api|http|скрипт\w*)\b",project.title+" "+project.description):
-        if limits.get("headroom_pct",{}).get("primary",0)<=0 or not hours or not calls:
+        if limits.get("headroom_pct",{}).get("primary",0)<=0:
             risks.append("unverified_execution_capacity")
+        elif not hours or not calls:
+            risks.append("unestimated_effort")
         if not supports_offer(agency,project.title+" "+project.description):
             risks.append("no_verified_execution_route")
     units = agency.store.query("SELECT units FROM scout_connects WHERE platform=? AND project_id=?",
@@ -219,13 +225,13 @@ def economics(agency, project, draft=None, estimate=None):
             "connect_cost_kopecks": 0 if project.platform=="sandbox" else None,
             "extra_cost_kopecks": None, "min_net_kopecks": settings.get("min_net_kopecks"),
             "deadline_hours": days*24 if days else None,
-            "net_hourly_kopecks": [net // h for h in reversed(hours)] if hours and net else None,
+            "net_hourly_kopecks": [net // h for h in reversed(hours)] if hours and hours[0] and net else None,
             "budget_rub": project.budget_max, "price_or_ceiling_rub": price,
             "fee_pct": fee, "net_before_labor_kopecks": net, "days": days,
             "net_per_day_kopecks": net // days if net and days else None}
 
 
-def decision(agency, project, row):
+def decision(agency, project, row, *, owner_review=False):
     from .engine import eligible
     settings = agency.store.settings()
     ok, reason = eligible(project,settings)
@@ -253,16 +259,23 @@ def decision(agency, project, row):
         return finish("REJECT","Сумма после подтверждённой комиссии ниже установленного минимума")
     if safety.get("status") in ("uncertain","unsafe"):
         return finish("REVIEW","Требуется проверка допустимости")
-    if technical.get("status") in ("uncertain","unsupported") or financial["risks"]:
+    risks = set(financial["risks"])
+    if owner_review and project.platform == "kwork" and settings["mode"] == "semi_auto":
+        risks.discard("unestimated_effort")
+    else:
+        owner_review = False
+    if technical.get("status") in ("uncertain","unsupported") or risks:
         return finish("REVIEW","Выполнимость или доступные ресурсы требуют проверки")
     if project.platform=="kwork" and financial["fee_pct"] is None:
         return finish("REVIEW","Не подтверждена комиссия")
-    if outlook in ("uncertain","unviable") or not row.get("draft"):
+    if outlook == "unviable" or (outlook == "uncertain" and not owner_review) or not row.get("draft"):
         return finish("REVIEW","Нужна проверка условий или экономики")
     if financial["days"] is None or financial["price_or_ceiling_rub"] is None:
         return finish("REVIEW","Не указаны цена или срок")
     if not settings["min_budget"] <= financial["price_or_ceiling_rub"] <= project.budget_max:
         return finish("REVIEW","Цена предложения вне согласованных границ")
+    if outlook == "uncertain" or "unestimated_effort" in financial["risks"]:
+        return finish("APPROVE","Только черновик. До отклика владелец проверяет трудоёмкость и рентабельность")
     return finish("APPROVE","Допустимо предварительное предложение")
 
 
@@ -273,6 +286,7 @@ GUIDANCE = (
     "score отражает только техническую выполнимость. technical и safety оцени отдельно. "
     "Экономическая неопределённость требует проверки. Не объявляй убыток по машинным часам. "
     "hours_low/high — машинные часы, founder_minutes_low/high — активное время владельца. "
+    "При оценке до часа допустим диапазон 0–1. В модельных вызовах учти переговоры, разработку и QA. "
     "http_requests_low/high — загрузки, python_operations_low/high — операции без модели. "
     "Неизвестные значения заполняй null. Не используй ставку за час без заданного тарифа. "
     " Внутренняя оценка: сопоставь сложность, объём, сроки, цену после комиссии, доступные инструменты, "

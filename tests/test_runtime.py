@@ -88,7 +88,8 @@ def test_agency_dispatches_two_orders_without_holding_platform_lock(tmp_path):
     asyncio.run(check())
 
 
-def test_shared_slots_and_legacy_daily_setting(tmp_path):
+def test_shared_slots_and_legacy_daily_setting(tmp_path, monkeypatch):
+    monkeypatch.setattr("agency.codex.CODEX_SLOTS", tmp_path / "slots")
     async def check():
         journal = RuntimeJournal(Store(tmp_path / "sandbox.sqlite3", simulation=True))
         keys = {journal.codex_context("m", "low", "sample", {}, daily=1) for _ in range(2)}

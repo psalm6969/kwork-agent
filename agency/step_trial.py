@@ -54,7 +54,13 @@ def preflight(state):
         cfg = {k:json.loads(v) for k,v in db.execute("SELECT key,value FROM settings")}
         grant = cfg.get("release") or {}
         receipts = grant.get("live_receipts",{}).get("kwork",{}) if grant.get("version")==info["implementation"] else {}
+        pauses = [r[0] for r in db.execute("SELECT name FROM operator_controls WHERE scope='role' AND paused=1")]
+        pending = db.execute("""SELECT count(*) FROM offers WHERE platform='kwork'
+                             AND status IN ('unknown','sending')""").fetchone()[0]
         return dict(info, mode=cfg.get("mode"), mvp=cfg.get("mvp_verified"), wallet=Store._wallet_state(db),
+                    **Store.offer_capacity(db,cfg), unresolved_offers=pending, paused_roles=pauses,
+                    switches=[k for k in ("halted","paused","draining") if cfg.get(k)],
+                    ai_paused_until=cfg["ai_paused_until"] if cfg["ai_paused_until"]>now() else None,
                     live_offer_used=bool(db.execute("SELECT 1 FROM live_offer_slot").fetchone()),
                     fee_pct=cfg.get("confirmed_fee_pct"), missing=sorted(BROWSER_WRITES-set(receipts)))
     finally:
@@ -132,6 +138,11 @@ class Trial:
             out.update(terms=s["terms"],brief=mask(s["brief"]),files=s["files"])
         if phase=="sales":
             out["assessment"] = s["assessment"]
+        if phase=="offer":
+            report=s["assessment"]
+            out.update(commercial=report["commercial"], economics=report["economics"], reason=report["decision_reason"])
+            if item["detail"]:
+                out["detail"]=mask(item["detail"])[:300]
         return out
 
     def guard(self):
@@ -259,10 +270,17 @@ class Trial:
             self.db.write("UPDATE external_actions SET state='stale',changed_at=? WHERE id=? AND state IN ('approved','pending')",
                           (now(),s["action"]))
         s.pop("action",None)
+        s.pop("order_question",None)
         s.pop("approved_scope",None)
         s.pop("next_node",None)
         s["note"]="Изменение условий. Согласовать заново"
         return "inbox"
+
+    def stage_question(self, body):
+        require(body.strip() and not has_credentials(body) and mask(body)==body,"Проверьте текст ответа")
+        s=self.s
+        s["action"]=self.market.stage_message("kwork","thread",s["thread"],body,incoming=s["history"][-1]["key"])
+        return "message"
 
     async def advance(self, phase, address, deadline):
         s, db, a = self.s, self.db, self.a
@@ -292,17 +310,18 @@ class Trial:
             if phase=="analyst":
                 key="kwork/"+self.pid
                 report=(await a._assess({key:(card,None,None)}))[0]
-                report.update(decision(a,card,report))
+                report.update(decision(a,card,report,owner_review=True))
                 s["assessment"]=report
                 return "sales"
             report=s["assessment"]
             if getattr(a.codex,"_quota_cache",False) is None:
-                await a.codex.quota()
-            report.update(decision(a,card,report))
+                from .codex import require_subscription
+                require_subscription(await a.codex.quota())
+            report.update(decision(a,card,report,owner_review=True))
             if report["decision"]!="APPROVE":
                 s["note"]=report["decision_reason"]
                 return "analyst"
-            a._save_analysis(card,{fingerprint(card,a._analyzer_version())},report)
+            a._save_analysis(card,{fingerprint(card,a._analyzer_version())},report,owner_review=True)
             offer=self.offer()
             require(offer and offer["status"]=="draft","Нет проверенного черновика")
             s["proposal"]={k:offer[k] for k in ("title","body","price","days")}
@@ -323,13 +342,11 @@ class Trial:
             require(not db.control_paused("role","Negotiator"),"Пауза Negotiator")
             card=self.card()
             require(fingerprint(card)==s["card"],"Исходная карточка изменилась")
-            result=await self.worker.routes.negotiate(card.description,s["history"])
+            result=await self.worker.routes.negotiate(card.description,s["history"],proposal=s["proposal"])
             s["terms"]=result["confirmed_terms"]
             if result["questions"] or result["proposed_changes"] or not s["terms"]:
                 body="\n".join(result["questions"]) or result["draft_answer"]
-                require(body.strip() and not has_credentials(body) and mask(body)==body,"Проверьте текст ответа")
-                s["action"]=self.market.stage_message("kwork","thread",s["thread"],body,incoming=s["history"][-1]["key"])
-                return "message"
+                return self.stage_question(body)
             return "order"
         if phase=="order":
             if await self.dialogue()!=s["history"]:
@@ -363,11 +380,14 @@ class Trial:
                     datetime.fromisoformat(deadline)>datetime.fromisoformat(now()),"Укажите точный срок заказа с часовым поясом")
             s["deadline"]=deadline
             require(not db.control_paused("role","Negotiator"),"Пауза Negotiator")
-            review=await self.worker.routes.confirm_terms({k:s[k] for k in
-                ("history","proposal","terms","brief","files","messages","deadline")})
+            context={k:s[k] for k in ("history","proposal","terms","brief","files","messages","deadline")}
+            review=await self.worker.routes.confirm_terms(dict(context,stage="order"))
             if not review["ready"] or review["blockers"]:
                 s["note"]=str(review["blockers"])[:300]
-                return "inbox"
+                if not review["message"].strip():
+                    return phase
+                s["order_question"]=True
+                return self.stage_question(review["message"])
             s["approved_scope"]=s["brief"]+"\nПодтверждённые условия:\n"+"\n".join(s["terms"])
             s["approved_scope"]+="\nВходящие сообщения. Учитывай только согласованные изменения:\n"+encode(
                 [m for m in s["history"]+s["messages"] if m["direction"]=="inbound"])
@@ -475,7 +495,9 @@ class Trial:
                 require(acceptance or db.settings()["mvp_verified"] and self.a.can_release("kwork","submit"),
                         "Нет общего допуска. Для выбранного отклика используйте --acceptance с --confirm")
                 require(db.decide_offer("kwork",self.pid,True,self.a.stopped),"Отклик не одобрен")
-                await self.a.send_one(project_id=self.pid,trial_ticket=claimed_ticket if acceptance else None)
+                attempted=await self.a.send_one(project_id=self.pid,trial_ticket=claimed_ticket if acceptance else None)
+                if not attempted and self.offer()["status"]=="approved":
+                    s["note"]="Клик не подтверждён. Сверьте preflight, паузы, лимит откликов и доступные места"
                 if acceptance and self.offer()["status"]=="sent":
                     from .kwork import Kwork
                     from .release import record_kwork_acceptance
@@ -499,7 +521,10 @@ class Trial:
         elif state in ("pending","approved"):
             if phase=="message":
                 require(not db.control_paused("role","Negotiator"),"Пауза Negotiator")
-                if await self.dialogue()!=s["history"]:
+                if s.get("order_question"):
+                    if not await self.check_scope():
+                        return self.revoke()
+                elif await self.dialogue()!=s["history"]:
                     return self.revoke()
                 def guard(baseline):
                     self.guard()
@@ -518,6 +543,7 @@ class Trial:
         if self.market.actions.get(identity)["state"]!="confirmed":
             return phase
         if phase=="message":
+            s.pop("order_question",None)
             s["answered"]=s["history"][-1]["key"]
         s.pop("action")
         return {"message":"inbox","download":"materials","delivery":"buyer"}[phase]
@@ -537,9 +563,23 @@ class TrialStore(Store):
 async def run(args):
     from .main import STATE, STOP, ROOT, SKILLS, single_worker, read_config, Kwork, Codex, CODEX_SLOTS
     if args.command=="preflight":
-        return preflight(STATE)
+        from .browser_profile import browser_profile
+        from .codex import command, CodexError
+        from .wasm import RUNTIME
+        from playwright.async_api import async_playwright
+        info=preflight(STATE)
+        try:
+            command()
+            cli=True
+        except CodexError:
+            cli=False
+        async with async_playwright() as pw:
+            chromium=Path(pw.chromium.executable_path).is_file()
+        return dict(info, local=dict(codex=cli, chromium=chromium, profile=browser_profile("chromium").path.is_dir(),
+                    wasi=(RUNTIME/"dist/python.wasm").is_file(),
+                    owner=read_config().get("TELEGRAM_OWNER_ID","").isdigit()))
     require(args.project and (STATE/"agency.sqlite3").is_file(),"Нужны ID проекта и существующая база")
-    with single_worker():
+    with single_worker(STATE):
         db=TrialStore(STATE/"agency.sqlite3")
         writes=args.command=="next" and bool(args.confirm) and not args.history
         operations=()

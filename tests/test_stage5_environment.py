@@ -20,6 +20,7 @@ from agency.orders import OrderError
     "x = {'count': value}",
     "ids = [row['id'] for row in rows]",
     "names = ['one', 'two']",
+    "args = ['main.py', str(number)] + sys.argv[1:]",
 ])
 def test_python_structure(src):
     result = source_text("main.py", src)

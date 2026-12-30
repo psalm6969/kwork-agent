@@ -673,6 +673,16 @@ class Store:
                        (project_id,))
             return True
 
+    @classmethod
+    def offer_capacity(cls, db, settings, *, live=False):
+        current_date = datetime.now(timezone(timedelta(hours=3))).date().isoformat()
+        used = db.execute("""SELECT count(*) FROM offers WHERE attempted_at>=?
+            OR (attempted_at IS NULL AND status='sent' AND created_at=?)""",
+            (day_start(), current_date)).fetchone()[0]
+        daily_limit = min(settings["daily_offers"], 3) if settings["cold_start"] else settings["daily_offers"]
+        max_active = min(2, cls.active_limit(settings)) if live else cls.active_limit(settings)
+        return dict(remaining_today=max(0, daily_limit-used), order_slots=max(0, max_active-cls.active_count(db)))
+
     def trial_offer_matches(self, db, ticket, proposal):
         """Only the active, owner-confirmed trial step may use its own offer."""
         if self.simulation or not ticket or not proposal or not db.execute(
@@ -711,13 +721,8 @@ class Store:
                 "SELECT 1 FROM offers WHERE platform='kwork' AND status IN ('sending','unknown')"
             ).fetchone()):
                 raise PermissionError("Разовый лимит исчерпан или требуется сверка предыдущего отклика")
-            current_date = datetime.now(timezone(timedelta(hours=3))).date().isoformat()
-            used = db.execute("""SELECT count(*) FROM offers WHERE attempted_at>=?
-                OR (attempted_at IS NULL AND status='sent' AND created_at=?)""",
-                (day_start(), current_date)).fetchone()[0]
-            daily_limit = min(settings["daily_offers"], 3) if settings["cold_start"] else settings["daily_offers"]
-            max_active = min(2, self.active_limit(settings)) if live else self.active_limit(settings)
-            if used >= daily_limit or self.active_count(db) >= max_active:
+            capacity = self.offer_capacity(db, settings, live=live)
+            if not capacity["remaining_today"] or not capacity["order_slots"]:
                 raise PermissionError("Достигнут лимит откликов или заказов")
             # Terms are indicative until negotiation. Recheck financial bounds at debit.
             permitted = db.execute("""SELECT 1 FROM offers o JOIN projects p
